@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import calendar
+import functools
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -82,6 +83,23 @@ def _wage_from_description(desc: str) -> int | None:
     return _amount(a) if a else None
 
 
+@functools.lru_cache(maxsize=512)
+def _key_re(key: str) -> re.Pattern:
+    """物件名・別名を探す正規表現。
+
+    - 空白の有無は気にしない（「Reef Stay」と「ReefStay」を同じに扱う）
+    - 数字で始まる・終わる名前は、前後に数字が続く所では当てない
+      （別名「01」が金額「10100」の中に当たらないように）
+    """
+    k = normalize(key)
+    pat = r"\s*".join(re.escape(ch) for ch in k)
+    if k[:1].isdigit():
+        pat = r"(?<!\d)" + pat
+    if k[-1:].isdigit():
+        pat += r"(?!\d)"
+    return re.compile(pat)
+
+
 def split_work(title: str, prop: Property) -> tuple[str, int | None]:
     """タイトルから作業名と金額を取り出す。
 
@@ -91,11 +109,10 @@ def split_work(title: str, prop: Property) -> tuple[str, int | None]:
     """
     t = unicodedata.normalize("NFKC", title)
     # 物件名を先に取り除く（物件名に含まれる数字を金額と取り違えないため）
-    for key in sorted([prop.name, *prop.aliases], key=len, reverse=True):
-        k = unicodedata.normalize("NFKC", key)
-        if k and k.lower() in t.lower():
-            i = t.lower().index(k.lower())
-            t = t[:i] + " " + t[i + len(k):]
+    for key in prop.keys:
+        m = _key_re(key).search(t.lower())
+        if m:
+            t = t[:m.start()] + " " + t[m.end():]
             break
     found = list(_AMOUNT.finditer(t))
     if not found:
@@ -109,10 +126,10 @@ def split_work(title: str, prop: Property) -> tuple[str, int | None]:
 
 def match_property(title: str, cfg: Config) -> tuple[Property | None, str]:
     """タイトルに含まれる物件を探す。(物件, 見つからない理由)。"""
-    t = normalize(title)
+    t = unicodedata.normalize("NFKC", title).lower()
     best_len, found = 0, []
     for p in cfg.properties:
-        hit = next((k for k in p.keys if k in t), None)
+        hit = next((k for k in p.keys if _key_re(k).search(t)), None)
         if not hit:
             continue
         if len(hit) > best_len:
@@ -298,7 +315,8 @@ def _due_date(cfg: Config, mj: MonthJobs, today: date) -> date:
     rule = str(cfg.client.get("payment_due", "next_month_end"))
     if rule.startswith("days:"):
         return today + timedelta(days=int(rule.split(":", 1)[1]))
-    y, m = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+    # 翌月末は「対象月の翌月末」。11月分なら12月31日（発行日が12月でも1月末にしない）
+    y, m = (mj.year + 1, 1) if mj.month == 12 else (mj.year, mj.month + 1)
     return date(y, m, calendar.monthrange(y, m)[1])
 
 
@@ -313,7 +331,7 @@ def build_invoice(mj: MonthJobs, cfg: Config, today: date) -> Document:
     notes = []
     if cfg.issuer.get("bank"):
         notes.append(f"お振込先：{cfg.issuer['bank']}")
-    notes.append("恐れ入りますが、振込手数料はご負担ください。")
+        notes.append("恐れ入りますが、振込手数料はご負担ください。")
 
     return Document(
         kind="invoice",
@@ -473,10 +491,10 @@ def parse_request(text: str, cfg: Config, today: date) -> Request | None:
     people = {p.cleaner for p in cfg.properties if p.cleaner}
     for person in people:
         props = [p for p in cfg.properties if p.cleaner == person]
-        names.append((person, props, f"{person}さん担当"))
+        names.append((person, props, f"{person} 担当分"))
         full = cfg.cleaner(person).full_name
         if full:
-            names.append((full, props, f"{person}さん担当"))
+            names.append((full, props, f"{person} 担当分"))
     names.sort(key=lambda x: len(x[0]), reverse=True)
 
     found: list[tuple[int, list[Property], str]] = []

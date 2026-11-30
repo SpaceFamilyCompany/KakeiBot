@@ -76,7 +76,7 @@ def test_invoice(mj, cfg):
     assert doc.rows[0] == ["物件A 清掃\n11/1(日)・11/2(月)", "2回", "¥8,000", "¥16,000"]
     assert [c.name for c in doc.columns] == ["品目", "数量", "単価", "金額"]
     assert doc.total == (16000 + 12000 + 20000 + 9000) * 110 // 100
-    assert ("お支払期限", "2027年1月31日") in doc.info
+    assert ("お支払期限", "2026年12月31日") in doc.info   # 11月分 → 翌月末
 
 
 @pytest.mark.parametrize("mode,amount,expect", [
@@ -132,7 +132,7 @@ def req(cfg, text):
     ("物件C＋物件Aの支払明細を作って",                           # 並びは設定ファイル順
      ("payslip", 2026, 11, [(["物件A", "物件C"], "物件C・物件A")], "")),
     ("田中さんの支払明細 2026年10月分",
-     ("payslip", 2026, 10, [(["物件A", "物件AB"], "田中さん担当")], "")),
+     ("payslip", 2026, 10, [(["物件A", "物件AB"], "田中 担当分")], "")),
     ("支払明細 全員分", ("payslip", 2026, 11, [], "")),
     ("まとめ1の明細", ("statement", 2026, 11, [(["物件A", "物件C"], "まとめ1")], "")),
     ("今月の明細 全部", ("statement", 2026, 12, [(["物件A", "物件AB", "物件C", "物件D"], "全物件")], "")),
@@ -220,7 +220,7 @@ def test_many_dates_wrap(cfg):
 def test_render_all(mj, cfg):
     docs = [ledger.build_statement(mj, cfg, list(cfg.properties), "全物件", TODAY),
             ledger.build_invoice(mj, cfg, TODAY),
-            ledger.build_payslip(mj, cfg, props(cfg, "物件A", "物件AB"), "田中さん担当", TODAY),
+            ledger.build_payslip(mj, cfg, props(cfg, "物件A", "物件AB"), "田中 担当分", TODAY),
             ledger.build_payslip(mj, cfg, props(cfg, "物件A", "物件C"), "物件A・物件C", TODAY)]
     for d in docs:
         assert render.to_pdf(d)[:4] == b"%PDF"
@@ -231,3 +231,12 @@ def test_render_all(mj, cfg):
 def test_example_config_loads():
     from pathlib import Path
     config.parse((Path(__file__).parent.parent / "seisou.example.yml").read_text(encoding="utf-8"))
+
+
+def test_numeric_alias_not_inside_amount():
+    cfg = config.parse(YAML.replace("name: 物件D,", "name: CASA01, aliases: [\"01\"],"))
+    mj = ledger.build_jobs([ev(1, "物件A エアコン 10100"), ev(2, "01"), ev(3, "CASA 01 2回目"),
+                            ev(4, "01 窓 10100")], 2026, 11, cfg)
+    assert [(j.prop.name, j.work, j.price) for j in mj.jobs] == [
+        ("物件A", "エアコン", 10100), ("CASA01", "清掃", 9000), ("CASA01", "清掃", 9000),
+        ("CASA01", "窓", 10100)]
