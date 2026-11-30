@@ -54,7 +54,6 @@ class Config:
     tax_rate: int
     calendar_ids: list[str]
     skip_keywords: list[str]
-    cleaner_label: str
     properties: list[Property]
     groups: dict[str, list[str]]
     cleaners: dict[str, Cleaner]
@@ -149,7 +148,6 @@ def parse(text: str) -> Config:
         tax_rate=_int(tax.get("rate", 10), "tax.rate"),
         calendar_ids=ids,
         skip_keywords=[str(k) for k in (cal.get("skip_keywords") or [])],
-        cleaner_label=str(cal.get("cleaner_label") or "担当"),
         properties=props,
         groups=groups,
         cleaners=cleaners,

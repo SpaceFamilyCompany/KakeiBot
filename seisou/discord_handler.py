@@ -1,12 +1,13 @@
-"""Discord から明細書・請求書・賃金明細書を作るコマンド。
+"""Discord から明細書・請求書・支払明細書を作る。
 
-  明細 11月 物件A          … 物件ごとの明細書
-  明細 11月 物件A 物件B    … 物件を組み合わせた明細書
-  明細 11月 まとめ1        … seisou.yml の groups に登録した組み合わせ
-  明細 11月                … 全物件
-  請求書 11月              … 親会社への請求書
-  賃金明細 11月 田中       … 清掃者ごとの賃金明細書（名前を省くと全員分）
-  清掃ヘルプ               … 使い方
+決まった書式ではなく、ふだんの言い方で頼めばよい。
+  「物件Aと物件Bの合計の明細書出して」 … 親会社向けの明細書（請求単価）
+  「11月の物件Cの明細」                 … 物件ごとの明細書
+  「物件Aと物件Bの支払明細出して」       … 委託先に渡す支払明細書（賃金）
+  「田中さんの支払明細」                 … 田中さん担当の物件をまとめた支払明細書
+  「支払明細 全員分」                    … 担当者ごとに全員分
+  「請求書 11月」                        … 親会社への請求書（全物件）
+  「清掃ヘルプ」                         … 使い方
 
 月を省くと先月分。まず確認用の画像を出し、ボタンで PDF / Excel を受け取る。
 """
@@ -28,24 +29,21 @@ from .calendar_source import fetch_month
 logger = logging.getLogger("kakeibo")
 JST = timezone(timedelta(hours=9))
 
-COMMANDS = {
-    "明細": "statement", "明細書": "statement", "清掃明細": "statement",
-    "請求書": "invoice",
-    "賃金明細": "payslip", "賃金明細書": "payslip", "給与明細": "payslip", "支払明細": "payslip",
-}
 HELP_WORDS = {"清掃ヘルプ", "明細ヘルプ", "清掃help"}
 
 HELP = (
-    "🧹 **清掃の帳票コマンド**（月を省くと先月分）\n"
+    "🧹 **清掃の帳票**（月を省くと先月分）\n"
+    "ふだんの言い方で頼めます。例：\n"
     "```\n"
-    "明細 11月 物件A         物件ごとの明細書\n"
-    "明細 11月 物件A 物件B   物件を組み合わせた明細書\n"
-    "明細 11月 まとめ1       登録したグループの明細書\n"
-    "明細 11月               全物件の明細書\n"
-    "請求書 11月             親会社への請求書\n"
-    "賃金明細 11月 田中      清掃者の賃金明細書（名前を省くと全員分）\n"
+    "物件Aと物件Bの合計の明細書出して   親会社向けの明細書\n"
+    "11月の物件Cの明細                 物件ごとの明細書\n"
+    "物件Aと物件Bの支払明細出して       委託先に渡す支払明細書\n"
+    "田中さんの支払明細                 担当物件をまとめた支払明細書\n"
+    "支払明細 全員分                   担当者ごとに全員分\n"
+    "請求書 11月                       親会社への請求書\n"
     "```\n"
-    "月は「先月」「今月」「2026年11月」「2026/11」でも指定できます。\n"
+    "「支払・賃金・給与・報酬・委託」が入っていれば支払明細書、なければ親会社向けの明細書です。\n"
+    "月は「先月」「今月」「11月」「2026年11月」「2026/11」で指定できます。\n"
     "確認用の画像が出たら、ボタンで PDF か Excel を受け取ってください。"
 )
 
@@ -58,14 +56,6 @@ def _channel_ok(message: discord.Message) -> bool:
     return not ids or message.channel.id in ids
 
 
-def _parse(text: str) -> tuple[str, list[str]] | None:
-    words = text.replace("　", " ").split()
-    if not words:
-        return None
-    kind = COMMANDS.get(words[0])
-    return (kind, words[1:]) if kind else None
-
-
 async def handle(message: discord.Message) -> bool:
     """清掃コマンドなら処理して True。それ以外は False を返して家計簿の処理に回す。"""
     text = (message.content or "").strip()
@@ -74,10 +64,8 @@ async def handle(message: discord.Message) -> bool:
             return False
         await message.channel.send(HELP)
         return True
-    parsed = _parse(text)
-    if not parsed or not _channel_ok(message):
+    if ("明細" not in text and "請求書" not in text) or not _channel_ok(message):
         return False
-    kind, words = parsed
 
     try:
         cfg = cfgmod.load()
@@ -86,7 +74,15 @@ async def handle(message: discord.Message) -> bool:
         return True
 
     today = datetime.now(JST).date()
-    year, month, rest = ledger.parse_month(words, today)
+    req = ledger.parse_request(text, cfg, today)
+    if req is None:
+        return False
+    if req.unknown:
+        await message.channel.send(
+            f"⚠️ 「{req.unknown}」が分かりませんでした。物件名・グループ名・担当者名を確認してください。\n"
+            "登録済み: " + "、".join([p.name for p in cfg.properties] + list(cfg.groups)))
+        return True
+    year, month = req.year, req.month
 
     async with message.channel.typing():
         try:
@@ -100,14 +96,9 @@ async def handle(message: discord.Message) -> bool:
             return True
         mj = ledger.build_jobs(events, year, month, cfg)
 
-        try:
-            docs = _build(kind, mj, cfg, rest, today)
-        except ValueError as e:
-            await message.channel.send(f"⚠️ {e}\n登録済み: " + "、".join(
-                [p.name for p in cfg.properties] + list(cfg.groups)))
-            return True
+        docs = _build(req, mj, cfg, today)
         if not docs:
-            await message.channel.send(f"{year}年{month}月は、賃金明細を作る清掃の記録がありません。")
+            await message.channel.send(f"{year}年{month}月は、対象の作業の記録がありません。")
             return True
 
         pngs = await asyncio.to_thread(lambda: [render.to_png(d) for d in docs])
@@ -116,7 +107,7 @@ async def handle(message: discord.Message) -> bool:
              for i, p in enumerate(pngs[:MAX_FILES])]
     head = f"📄 **{year}年{month}月分 {docs[0].title}** の確認用画像です"
     if len(docs) > 1:
-        head += f"（{len(docs)}人分）"
+        head += f"（{len(docs)}枚）"
     if len(docs) > MAX_FILES:
         head += f"\n画像は最初の{MAX_FILES}件だけ表示しています。ファイルは全員分作ります。"
     head += "\n内容がよければ、下のボタンでファイルを受け取ってください。"
@@ -125,14 +116,14 @@ async def handle(message: discord.Message) -> bool:
     return True
 
 
-def _build(kind: str, mj: ledger.MonthJobs, cfg, rest: list[str],
+def _build(req: ledger.Request, mj: ledger.MonthJobs, cfg,
            today: date) -> list[ledger.Document]:
-    if kind == "statement":
-        return [ledger.build_statement(mj, cfg, rest, today)]
-    if kind == "invoice":
+    if req.kind == "invoice":
         return [ledger.build_invoice(mj, cfg, today)]
-    names = rest or ledger.cleaners_in(mj)
-    return [ledger.build_payslip(mj, cfg, n, today) for n in names]
+    if req.kind == "statement":
+        return [ledger.build_statement(mj, cfg, ps, label, today) for ps, label in req.targets]
+    sets = req.targets or ledger.payslip_sets(mj, cfg)
+    return [ledger.build_payslip(mj, cfg, ps, label, today) for ps, label in sets]
 
 
 class IssueView(discord.ui.View):

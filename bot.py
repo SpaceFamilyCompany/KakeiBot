@@ -29,7 +29,7 @@ except ImportError:
     nisshi = None  # 未インストールでもbotは起動する
 
 try:
-    from seisou import discord_handler as seisou  # 民泊清掃の明細書・請求書・賃金明細書
+    from seisou import discord_handler as seisou  # 民泊清掃の明細書・請求書・支払明細書
 except ImportError:
     seisou = None
 
@@ -1408,7 +1408,7 @@ async def on_message(message: discord.Message):
     if nisshi and await nisshi.handle(message):
         return
 
-    # 清掃の帳票コマンド（明細 / 請求書 / 賃金明細）
+    # 清掃の帳票コマンド（明細 / 請求書 / 支払明細）
     if seisou and await seisou.handle(message):
         return
 
