@@ -29,6 +29,11 @@ except ImportError:
     nisshi = None  # 未インストールでもbotは起動する
 
 try:
+    from seisou import discord_handler as seisou  # 民泊清掃の明細書・請求書・賃金明細書
+except ImportError:
+    seisou = None
+
+try:
     import drive_sync  # Google Driveデータ永続化
 except ImportError:
     drive_sync = None
@@ -1401,6 +1406,10 @@ async def on_message(message: discord.Message):
 
     # 航海日誌処理（Notionメモ自動保存）
     if nisshi and await nisshi.handle(message):
+        return
+
+    # 清掃の帳票コマンド（明細 / 請求書 / 賃金明細）
+    if seisou and await seisou.handle(message):
         return
 
     # ── 重複追加の確認応答 ──────────────────────────────
