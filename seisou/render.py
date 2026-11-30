@@ -93,7 +93,8 @@ def to_pdf(doc: Document) -> bytes:
     # 明細表
     al = {"left": 0, "center": 1, "right": 2}
     header = [Paragraph(c.name, st(9.5, 1)) for c in doc.columns]
-    body = [[Paragraph(v, st(9.5, al[c.align])) for v, c in zip(r, doc.columns)]
+    body = [[Paragraph(_pdf_cell(v, width * c.width - 12), st(9.5, al[c.align]))
+             for v, c in zip(r, doc.columns)]
             for r in doc.rows] or [[Paragraph("対象期間に清掃の記録がありません", st(9.5))]
                                    + [""] * (len(doc.columns) - 1)]
     table = Table([header] + body, colWidths=[width * c.width for c in doc.columns],
@@ -173,10 +174,14 @@ def to_xlsx(doc: Document) -> bytes:
     put(r, 1, doc.lead, 10); r += 2
 
     put(r, 1, doc.total_label, 12, True, wrap=False)
-    c = put(r, 2, doc.total, 15, True, "right", '"¥"#,##0')
-    for col in (1, 2):
-        ws.cell(row=r, column=col).border = Border(top=Side("medium"), bottom=Side("medium"),
-                                                   left=Side("medium"), right=Side("medium"))
+    # 金額は2列ぶんの幅をとる（1列だと桁が多いと ### になる）
+    ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=3)
+    put(r, 2, doc.total, 15, True, "right", '"¥"#,##0')
+    box = Side("medium")
+    for col in (1, 2, 3):
+        ws.cell(row=r, column=col).border = Border(
+            top=box, bottom=box, left=box if col in (1, 2) else None,
+            right=box if col in (1, 3) else None)
     ws.cell(row=r, column=1).fill = PatternFill("solid", fgColor="EEF1F5")
     ws.row_dimensions[r].height = 26
     r += 2
@@ -188,6 +193,9 @@ def to_xlsx(doc: Document) -> bytes:
     first = r + 1
     for row in doc.rows:
         r += 1
+        widths = [ws.column_dimensions[get_column_letter(i)].width for i in range(1, ncol + 1)]
+        row = [_xlsx_wrap(v, w) for v, w in zip(row, widths)]
+        ws.row_dimensions[r].height = 16 * max(v.count("\n") + 1 for v in row) + 4
         for i, (v, col) in enumerate(zip(row, doc.columns), 1):
             # 金額は数値で入れて、Excel 上で足し算し直せるようにする
             if v.startswith("¥"):
@@ -241,8 +249,24 @@ def to_png(doc: Document) -> bytes:
     right_lines = [f"{k}：{v}" for k, v in _info_lines(doc)] + [""] + _issuer_lines(doc)
     warn = doc.warnings
     rows = doc.rows or [["対象期間に清掃の記録がありません"]]
+    xs = [M]
+    for c in doc.columns:
+        xs.append(xs[-1] + inner * c.width)
+
+    # セルの中身を行に分ける。1行目は通常の文字、2行目以降（清掃日）は小さい文字で折り返す
+    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    def cell_lines(v, i):
+        head, *rest = v.split("\n")
+        sub_lines = [l for part in rest
+                     for l in _pack(part, xs[i + 1] - xs[i] - 24,
+                                    lambda t: measure.textlength(t, font=f_small))]
+        return head, sub_lines
+    heights = []
+    for r in rows:
+        extra = 0 if len(r) == 1 else max(len(cell_lines(v, i)[1]) for i, v in enumerate(r))
+        heights.append(row_h + 30 * extra)
     H = (M + 90 + max(130, len(right_lines) * 32) + 40 + 110 + 30
-         + row_h * (len(rows) + 1) + 30 + 40 * len(doc.summary)
+         + row_h + sum(heights) + 30 + 40 * len(doc.summary)
          + (40 + 32 * len(doc.notes) if doc.notes else 0)
          + (70 + 34 * len(warn) if warn else 0) + M)
 
@@ -287,32 +311,35 @@ def to_png(doc: Document) -> bytes:
     y += 110 + 30
 
     # 明細表
-    xs = [M]
-    for c in doc.columns:
-        xs.append(xs[-1] + inner * c.width)
     d.rectangle((M, y, W - M, y + row_h), fill=shade)
     for i, c in enumerate(doc.columns):
         cw = d.textlength(c.name, font=f_txt)
         d.text(((xs[i] + xs[i + 1] - cw) / 2, y + 9), c.name, font=f_txt, fill=ink)
+    tops = [y + row_h]
+    for h in heights:
+        tops.append(tops[-1] + h)
     for n, r in enumerate(rows):
-        ry = y + row_h * (n + 1)
+        ry, rh = tops[n], heights[n]
         if n % 2 == 1:
-            d.rectangle((M, ry, W - M, ry + row_h), fill=(247, 249, 251))
+            d.rectangle((M, ry, W - M, ry + rh), fill=(247, 249, 251))
         if len(r) == 1:
             d.text((M + 14, ry + 9), r[0], font=f_txt, fill=sub)
             continue
         for i, (v, c) in enumerate(zip(r, doc.columns)):
-            v = fit(v, f_txt, xs[i + 1] - xs[i] - 24)
+            head, sub_lines = cell_lines(v, i)
+            head = fit(head, f_txt, xs[i + 1] - xs[i] - 24)
             if c.align == "right":
-                text_r(xs[i + 1] - 12, ry + 9, v, f_txt)
+                text_r(xs[i + 1] - 12, ry + 9, head, f_txt)
             elif c.align == "center":
-                vw = d.textlength(v, font=f_txt)
-                d.text(((xs[i] + xs[i + 1] - vw) / 2, ry + 9), v, font=f_txt, fill=ink)
+                vw = d.textlength(head, font=f_txt)
+                d.text(((xs[i] + xs[i + 1] - vw) / 2, ry + 9), head, font=f_txt, fill=ink)
             else:
-                d.text((xs[i] + 12, ry + 9), v, font=f_txt, fill=ink)
-    bottom = y + row_h * (len(rows) + 1)
-    for n in range(len(rows) + 2):
-        d.line((M, y + row_h * n, W - M, y + row_h * n), fill=line, width=1)
+                d.text((xs[i] + 12, ry + 9), head, font=f_txt, fill=ink)
+            for k, l in enumerate(sub_lines):
+                d.text((xs[i] + 12, ry + 44 + 30 * k), l, font=f_small, fill=sub)
+    bottom = tops[-1]
+    for t in [y] + tops:
+        d.line((M, t, W - M, t), fill=line, width=1)
     for x in xs:
         d.line((x, y, x, bottom), fill=line, width=1)
     y = bottom + 30
@@ -346,6 +373,46 @@ def to_png(doc: Document) -> bytes:
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
     return buf.getvalue()
+
+
+def _pdf_cell(v: str, width: float) -> str:
+    """改行の後ろ（清掃日）を小さい灰色の字にして、Paragraph 用に組み立てる。"""
+    from xml.sax.saxutils import escape
+
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    head, *rest = v.split("\n")
+    out = escape(head)
+    for part in rest:
+        for line in _pack(part, width, lambda t: stringWidth(t, FONT_NAME, 8)):
+            out += f'<br/><font size="8" color="#4B5563">{escape(line)}</font>'
+    return out
+
+
+def _pack(text: str, width: float, measure) -> list[str]:
+    """「11/1(日)・11/3(火)・…」を「・」の直後でだけ折り返す（日付の途中で切らない）。"""
+    tokens = [t + "・" for t in text.split("・")]
+    tokens[-1] = tokens[-1][:-1]
+    lines, cur = [], ""
+    for t in tokens:
+        if cur and measure(cur + t.rstrip("・")) > width:
+            lines.append(cur)
+            cur = t
+        else:
+            cur += t
+    return lines + ([cur] if cur else [])
+
+
+def _xlsx_wrap(v: str, col_width: float) -> str:
+    """Excel 用に改行を入れておく（全角は幅2で数える）。Excel 任せだと日付の途中で切れる。"""
+    import unicodedata
+    if "\n" not in v:
+        return v
+    w = lambda s: sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+    head, *rest = v.split("\n")
+    out = [head]
+    for part in rest:
+        out += _pack(part, col_width - 3, w)
+    return "\n".join(out)
 
 
 _NO_LINE_START = "、。，．）」』】！？ー・…"

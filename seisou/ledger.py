@@ -206,22 +206,33 @@ def resolve_targets(words: list[str], cfg: Config) -> tuple[list[Property], str]
     return props, "・".join(p.name for p in props)
 
 
+ITEM_COLUMNS = [Column("品目", 0.50), Column("数量", 0.12, "right"),
+                Column("単価", 0.17, "right"), Column("金額", 0.21, "right")]
+
+
+def item_rows(jobs: list[Job], props: list[Property]) -> tuple[list[list[str]], int]:
+    """請求書・明細書で共通の品目行。物件ごとに1行、2行目に清掃した日付を並べる。
+
+    品目は「物件名 清掃」+ 改行 + 「11/1(日)・11/8(日)」の形。
+    """
+    rows, amount = [], 0
+    for p in props:
+        days = [j.day for j in jobs if j.prop is p]
+        if not days:
+            continue
+        item = f"{p.name} 清掃\n" + "・".join(md_w(d) for d in days)
+        rows.append([item, f"{len(days)}回", yen(p.price), yen(len(days) * p.price)])
+        amount += len(days) * p.price
+    return rows, amount
+
+
 def build_statement(mj: MonthJobs, cfg: Config, words: list[str], today: date) -> Document:
     props, label = resolve_targets(words, cfg)
     names = {p.name for p in props}
     jobs = [j for j in mj.jobs if j.prop.name in names]
 
-    rows = [[md_w(j.day), j.prop.name, "清掃", yen(j.prop.price)] for j in jobs]
-    amount = sum(j.prop.price for j in jobs)
-
-    # 物件ごとの小計（2物件以上のときだけ）
-    summary = []
-    if len(props) > 1:
-        for p in props:
-            n = sum(1 for j in jobs if j.prop is p)
-            summary.append((f"{p.name}（{n}回）", yen(n * p.price)))
-    tax_rows, total = _tax_summary(cfg, amount)
-    summary += tax_rows
+    rows, amount = item_rows(jobs, props)
+    summary, total = _tax_summary(cfg, amount)
 
     client = cfg.client
     return Document(
@@ -235,8 +246,8 @@ def build_statement(mj: MonthJobs, cfg: Config, words: list[str], today: date) -
         lead=f"対象：{label}　清掃 {len(jobs)} 回",
         total_label="合計金額" + ("（税込）" if cfg.tax_mode != "none" else ""),
         total=total,
-        columns=[Column("日付", 0.18, "center"), Column("物件", 0.44),
-                 Column("作業", 0.14, "center"), Column("金額", 0.24, "right")],
+        columns=ITEM_COLUMNS,
+        info=[("対象期間", period_text((mj.start, mj.end)))],
         rows=rows,
         summary=summary,
         warnings=_warnings(mj),
@@ -253,13 +264,7 @@ def _due_date(cfg: Config, mj: MonthJobs, today: date) -> date:
 
 
 def build_invoice(mj: MonthJobs, cfg: Config, today: date) -> Document:
-    rows, amount = [], 0
-    for p in cfg.properties:
-        n = sum(1 for j in mj.jobs if j.prop is p)
-        if not n:
-            continue
-        rows.append([p.name, f"{n}回", yen(p.price), yen(n * p.price)])
-        amount += n * p.price
+    rows, amount = item_rows(mj.jobs, cfg.properties)
     summary, total = _tax_summary(cfg, amount)
 
     client = cfg.client
@@ -282,8 +287,7 @@ def build_invoice(mj: MonthJobs, cfg: Config, today: date) -> Document:
         lead=f"{mj.month}月分の民泊清掃業務について、下記のとおりご請求申し上げます。",
         total_label="ご請求金額" + ("（税込）" if cfg.tax_mode != "none" else ""),
         total=total,
-        columns=[Column("品目", 0.46), Column("数量", 0.14, "right"),
-                 Column("単価", 0.18, "right"), Column("金額", 0.22, "right")],
+        columns=ITEM_COLUMNS,
         rows=rows,
         summary=summary,
         number=number,

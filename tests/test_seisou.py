@@ -59,9 +59,11 @@ def test_description_html(cfg):
 
 def test_statement_group(mj, cfg):
     doc = ledger.build_statement(mj, cfg, ["まとめ1"], TODAY)
-    assert len(doc.rows) == 4
+    assert doc.rows == [
+        ["物件A 清掃\n11/1(日)・11/2(月)", "2回", "¥8,000", "¥16,000"],
+        ["物件C 清掃\n11/4(水)・11/5(木)", "2回", "¥10,000", "¥20,000"],
+    ]
     assert doc.total == (8000 * 2 + 10000 * 2) * 110 // 100
-    assert ("物件A（2回）", "¥16,000") in doc.summary
     assert any("打ち合わせ" in w for w in doc.warnings)
     assert not any("キャンセル" in w for w in doc.warnings)
 
@@ -76,7 +78,8 @@ def test_statement_adhoc_and_unknown(mj, cfg):
 def test_invoice(mj, cfg):
     doc = ledger.build_invoice(mj, cfg, TODAY)
     assert doc.number == "INV-202611"
-    assert doc.rows[0] == ["物件A", "2回", "¥8,000", "¥16,000"]
+    assert doc.rows[0] == ["物件A 清掃\n11/1(日)・11/2(月)", "2回", "¥8,000", "¥16,000"]
+    assert [c.name for c in doc.columns] == ["品目", "数量", "単価", "金額"]
     assert doc.total == 48000 * 110 // 100
     assert ("お支払期限", "2027年1月31日") in doc.info
 
@@ -126,6 +129,15 @@ def test_config_errors():
         config.parse(YAML.replace("[物件A, 物件C]", "[物件A, 物件Q]"))
     with pytest.raises(config.ConfigError):
         config.parse(YAML.replace("price: 8000", "price: 八千"))
+
+
+def test_many_dates_wrap(cfg):
+    events = [{"day": date(2026, 11, d), "title": "物件A", "description": ""} for d in range(1, 31)]
+    mj = ledger.build_jobs(events, 2026, 11, cfg)
+    doc = ledger.build_invoice(mj, cfg, TODAY)
+    assert doc.rows[0][1] == "30回"
+    assert render.to_png(doc)[:4] == b"\x89PNG"
+    assert render.to_pdf(doc)[:4] == b"%PDF"
 
 
 def test_render_all(mj, cfg):
