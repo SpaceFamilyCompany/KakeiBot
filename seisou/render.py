@@ -365,7 +365,7 @@ def to_png(doc: Document) -> bytes:
     if warn:
         y += 30
         d.rectangle((M, y, W - M, y + 40 + 34 * len(warn)), outline=warn_c, width=2)
-        d.text((M + 16, y + 8), f"要確認：数えていない予定 {len(warn)}件（帳票には載りません）",
+        d.text((M + 16, y + 8), f"要確認 {len(warn)}件（この欄は帳票には載りません）",
                font=f_small, fill=warn_c)
         for i, w in enumerate(warn):
             d.text((M + 16, y + 42 + 34 * i), fit(w, f_small, inner - 32), font=f_small, fill=sub)

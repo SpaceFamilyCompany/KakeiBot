@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import calendar
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -17,12 +18,23 @@ from .config import Config, Property, normalize
 # 清掃実績
 # ────────────────────────────────────────────
 
+DEFAULT_WORK = "清掃"
+
+
 @dataclass
 class Job:
     day: date
     prop: Property
     cleaners: list[str]
     title: str
+    work: str = DEFAULT_WORK     # 品目に出す作業名（ルームクリーニングなど）
+    price: int = 0               # 請求単価
+    wage: int = 0                # 清掃者への支払額
+    wage_given: bool = True      # 特殊作業で賃金が書かれていなければ False（要確認に出す）
+
+    @property
+    def item(self) -> str:
+        return f"{self.prop.name} {self.work}"
 
 
 @dataclass
@@ -59,6 +71,51 @@ def _cleaners_from_description(desc: str, label: str) -> list[str]:
         return []
     names = re.split(r"[、,，/／・\s]+", m.group(1).strip())
     return [n for n in names if n]
+
+
+_AMOUNT = re.compile(
+    r"[¥￥]?\s*(?:(\d+(?:\.\d+)?)\s*万|(\d{1,3}(?:,\d{3})+|\d{3,}))\s*円?")
+
+
+def _amount(m: re.Match) -> int:
+    if m.group(1):
+        return round(float(m.group(1)) * 10000)
+    return int(m.group(2).replace(",", ""))
+
+
+def _wage_from_description(desc: str) -> int | None:
+    """説明欄の「賃金: 8000」を読む。"""
+    text = unicodedata.normalize("NFKC", _TAG.sub("\n", desc or ""))
+    m = re.search(r"(?:賃金|給料|支払)\s*[:：]\s*(.+)", text)
+    if not m:
+        return None
+    a = _AMOUNT.search(m.group(1))
+    return _amount(a) if a else None
+
+
+def split_work(title: str, prop: Property) -> tuple[str, int | None]:
+    """タイトルから作業名と金額を取り出す。
+
+    「物件A ルームクリーニング 15000」→ ("ルームクリーニング", 15000)
+    「物件A」「物件A 清掃」          → ("清掃", None)
+    金額が書いていなければ、通常の清掃として扱う。
+    """
+    t = unicodedata.normalize("NFKC", title)
+    # 物件名を先に取り除く（物件名に含まれる数字を金額と取り違えないため）
+    for key in sorted([prop.name, *prop.aliases], key=len, reverse=True):
+        k = unicodedata.normalize("NFKC", key)
+        if k and k.lower() in t.lower():
+            i = t.lower().index(k.lower())
+            t = t[:i] + " " + t[i + len(k):]
+            break
+    found = list(_AMOUNT.finditer(t))
+    if not found:
+        return DEFAULT_WORK, None
+    last = found[-1]
+    price = _amount(last)
+    work = (t[:last.start()] + " " + t[last.end():])
+    work = " ".join(work.replace("　", " ").split()).strip(" ・-/：:")
+    return work or DEFAULT_WORK, price
 
 
 def match_property(title: str, cfg: Config) -> tuple[Property | None, str]:
@@ -98,7 +155,14 @@ def build_jobs(events: list[dict], year: int, month: int, cfg: Config) -> MonthJ
         cleaners = _cleaners_from_description(ev.get("description", ""), cfg.cleaner_label)
         if not cleaners and prop.cleaner:
             cleaners = [prop.cleaner]
-        result.jobs.append(Job(day, prop, cleaners, title))
+        work, price = split_work(title, prop)
+        if price is None:                       # 通常の清掃：物件の単価
+            job = Job(day, prop, cleaners, title, DEFAULT_WORK, prop.price, prop.wage)
+        else:                                   # 特殊作業：タイトルの金額、賃金は説明欄
+            wage = _wage_from_description(ev.get("description", ""))
+            job = Job(day, prop, cleaners, title, work, price,
+                      prop.wage if wage is None else wage, wage is not None)
+        result.jobs.append(job)
     return result
 
 
@@ -211,18 +275,26 @@ ITEM_COLUMNS = [Column("品目", 0.50), Column("数量", 0.12, "right"),
 
 
 def item_rows(jobs: list[Job], props: list[Property]) -> tuple[list[list[str]], int]:
-    """請求書・明細書で共通の品目行。物件ごとに1行、2行目に清掃した日付を並べる。
+    """請求書・明細書で共通の品目行。2行目に作業した日付を並べる。
 
-    品目は「物件名 清掃」+ 改行 + 「11/1(日)・11/8(日)」の形。
+    物件ごと・作業ごと・単価ごとに1行。通常の清掃を先に、特殊作業を後に並べる。
+      物件A 清掃               13回  ¥8,000   ¥104,000
+        11/1(日)・11/3(火)・…
+      物件A ルームクリーニング   1回 ¥15,000   ¥15,000
+        11/20(金)
     """
     rows, amount = [], 0
     for p in props:
-        days = [j.day for j in jobs if j.prop is p]
-        if not days:
-            continue
-        item = f"{p.name} 清掃\n" + "・".join(md_w(d) for d in days)
-        rows.append([item, f"{len(days)}回", yen(p.price), yen(len(days) * p.price)])
-        amount += len(days) * p.price
+        mine = [j for j in jobs if j.prop is p]
+        keys = []
+        for j in sorted(mine, key=lambda j: (j.work != DEFAULT_WORK, j.day)):
+            if (j.work, j.price) not in keys:
+                keys.append((j.work, j.price))
+        for work, price in keys:
+            days = [j.day for j in mine if (j.work, j.price) == (work, price)]
+            item = f"{p.name} {work}\n" + "・".join(md_w(d) for d in days)
+            rows.append([item, f"{len(days)}回", yen(price), yen(len(days) * price)])
+            amount += len(days) * price
     return rows, amount
 
 
@@ -243,7 +315,7 @@ def build_statement(mj: MonthJobs, cfg: Config, words: list[str], today: date) -
         issue_date=today,
         period=(mj.start, mj.end),
         issuer=cfg.issuer,
-        lead=f"対象：{label}　清掃 {len(jobs)} 回",
+        lead=f"対象：{label}　作業 {len(jobs)}件",
         total_label="合計金額" + ("（税込）" if cfg.tax_mode != "none" else ""),
         total=total,
         columns=ITEM_COLUMNS,
@@ -313,8 +385,8 @@ def cleaners_in(mj: MonthJobs) -> list[str]:
 def build_payslip(mj: MonthJobs, cfg: Config, cleaner_name: str, today: date) -> Document:
     c = cfg.cleaner(cleaner_name)
     jobs = [j for j in mj.jobs if cleaner_name in j.cleaners]
-    rows = [[md_w(j.day), j.prop.name, yen(j.prop.wage)] for j in jobs]
-    gross = sum(j.prop.wage for j in jobs)
+    rows = [[md_w(j.day), j.item, yen(j.wage)] for j in jobs]
+    gross = sum(j.wage for j in jobs)
 
     summary = [("支給額合計", yen(gross))]
     net = gross
@@ -331,6 +403,9 @@ def build_payslip(mj: MonthJobs, cfg: Config, cleaner_name: str, today: date) ->
     unassigned = [j for j in mj.jobs if not j.cleaners]
     warnings = _warnings(mj) + [
         f"{md(j.day)}「{j.title}」… 担当者が決まっていない" for j in unassigned
+    ] + [
+        f"{md(j.day)}「{j.title}」… 賃金が書いていないので通常の {yen(j.wage)} で計算"
+        for j in jobs if not j.wage_given
     ]
     return Document(
         kind="payslip",
@@ -340,10 +415,10 @@ def build_payslip(mj: MonthJobs, cfg: Config, cleaner_name: str, today: date) ->
         issue_date=today,
         period=(mj.start, mj.end),
         issuer=cfg.issuer,
-        lead=f"{mj.month}月分の清掃 {len(jobs)}回について、下記のとおりお支払いいたします。",
+        lead=f"{mj.month}月分の作業 {len(jobs)}件について、下記のとおりお支払いいたします。",
         total_label="お支払額",
         total=net,
-        columns=[Column("日付", 0.22, "center"), Column("物件", 0.50),
+        columns=[Column("日付", 0.22, "center"), Column("内容", 0.50),
                  Column("金額", 0.28, "right")],
         rows=rows,
         summary=summary,

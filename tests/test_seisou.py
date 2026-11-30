@@ -153,3 +153,43 @@ def test_render_all(mj, cfg):
 def test_example_config_loads():
     from pathlib import Path
     config.parse((Path(__file__).parent.parent / "seisou.example.yml").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("title,expect", [
+    ("物件A", ("清掃", None)),
+    ("物件A 清掃", ("清掃", None)),
+    ("物件A ルームクリーニング 15000", ("ルームクリーニング", 15000)),
+    ("物件A　ルームクリーニング　１５,０００円", ("ルームクリーニング", 15000)),
+    ("A邸 エアコン洗浄 ¥12,000", ("エアコン洗浄", 12000)),
+    ("物件A 窓拭き 1.5万", ("窓拭き", 15000)),
+    ("物件A 8000", ("清掃", 8000)),
+])
+def test_split_work(cfg, title, expect):
+    assert ledger.split_work(title, cfg.property_by_name("物件A")) == expect
+
+
+def test_property_digits_not_amount():
+    cfg = config.parse(YAML.replace("物件C", "コーポ101"))
+    assert ledger.split_work("コーポ101 清掃", cfg.property_by_name("コーポ101")) == ("清掃", None)
+
+
+def test_special_work_rows(cfg):
+    ev = lambda d, t, desc="": {"day": date(2026, 11, d), "title": t, "description": desc}
+    mj = ledger.build_jobs([
+        ev(1, "物件A"), ev(8, "物件A"),
+        ev(20, "物件A ルームクリーニング 15000", "賃金: 9000"),
+        ev(3, "物件A エアコン洗浄 12000"),            # 賃金なし → 通常の賃金で要確認
+    ], 2026, 11, cfg)
+    doc = ledger.build_invoice(mj, cfg, TODAY)
+    assert [r[0] for r in doc.rows] == [
+        "物件A 清掃\n11/1(日)・11/8(日)",
+        "物件A エアコン洗浄\n11/3(火)",
+        "物件A ルームクリーニング\n11/20(金)",
+    ]
+    assert doc.rows[2][2:] == ["¥15,000", "¥15,000"]
+    assert doc.total == (16000 + 12000 + 15000) * 110 // 100
+
+    slip = ledger.build_payslip(mj, cfg, "田中", TODAY)
+    assert ["11/20(金)", "物件A ルームクリーニング", "¥9,000"] in slip.rows
+    assert sum(int(r[2][1:].replace(",", "")) for r in slip.rows) == 5000 * 3 + 9000
+    assert any("エアコン洗浄" in w and "賃金が書いていない" in w for w in slip.warnings)
