@@ -2500,7 +2500,6 @@ async def on_message(message: discord.Message):
             if IS_RAILWAY:
                 try:
                     import nisshi as _nisshi
-                    import asyncio
                     drive_url = await asyncio.to_thread(
                         _nisshi.upload_to_drive, image_bytes, fname, media_type
                     )
