@@ -1826,7 +1826,10 @@ async def on_ready():
 
     # nisshi動作確認ログ
     if nisshi:
-        logger.info(f"✅ nisshi loaded / NOTION_TOKEN={'set' if nisshi.NOTION_TOKEN else 'MISSING'}")
+        logger.info(
+            f"✅ nisshi loaded / NOTION_TOKEN={'set' if nisshi.NOTION_TOKEN else 'MISSING'}"
+            f" / MEMO_PAGE_ID={'set' if nisshi.MEMO_PAGE_ID else 'MISSING'}"
+        )
     else:
         logger.warning("⚠️ nisshi not loaded")
 
