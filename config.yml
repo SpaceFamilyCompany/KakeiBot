@@ -41,11 +41,14 @@ categories:
 # 使用するClaudeモデルの設定です。
 # 通常は変更不要です。
 ai:
-  model: claude-haiku-4-5-20251001
+  # モデルは、公式ドキュメントで最新版を確認して使う（https://platform.claude.com/docs/en/models/overview）
+  model: claude-haiku-5-5
   # ふだんの言葉の依頼を受け付け、使う機能を選ぶモデル
   reception_model: claude-haiku-5-5
-  receipt_max_tokens: 600
-  category_advice_max_tokens: 200
+  # 経理モードの難しい質問に答えるモデル
+  expert_model: claude-sonnet-5-5
+  receipt_max_tokens: 4096
+  category_advice_max_tokens: 2048
 
 # ── ボイスメッセージ ────────────────────────────────────────
 # 声をこのPCの中で文字にします（音声は外部サービスに送りません）。

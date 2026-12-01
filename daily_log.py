@@ -264,13 +264,17 @@ def generate_log(today_str, memo_text, yesterday_log, images=None):
         },
         json={
             "model": load_model(),
-            "max_tokens": 1500,
+            "max_tokens": 8192,
             "system": system_prompt,
             "messages": [{"role": "user", "content": content}],
         },
     )
     r.raise_for_status()
-    raw = r.json()["content"][0]["text"]
+    data = r.json()
+    if data.get("stop_reason") == "refusal":
+        raise ValueError("AIが回答を控えました")
+    # 新しいモデルは、先頭に「考えた内容」のブロックが入ることがあるので、文章だけを読む
+    raw = "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
 
     # JSON抽出
     match = re.search(r"\{.*\}", raw, re.DOTALL)

@@ -85,10 +85,11 @@ def _default_yaml_config() -> dict:
             "光熱費", "医療費", "娯楽費", "外食費", "衣服費", "日用品", "その他",
         ],
         "ai": {
-            "model": "claude-haiku-4-5-20251001",
+            "model": "claude-haiku-5-5",
             "reception_model": "claude-haiku-5-5",
-            "receipt_max_tokens": 600,
-            "category_advice_max_tokens": 200,
+            "expert_model": "claude-sonnet-5-5",
+            "receipt_max_tokens": 4096,
+            "category_advice_max_tokens": 2048,
         },
         "voice": {
             "enabled": True,
@@ -289,9 +290,36 @@ def search_records(user_id: int, keyword: str = "", min_amount: int = 0,
 # 経理AIアドバイザー（v1.2）
 # ────────────────────────────────────────────
 
+class AIUnavailable(Exception):
+    """AIの返事を使えない（回答を控えた、文章がない）"""
+
+
+def ai_text(response) -> str:
+    """返事の文章だけを取り出す。新しいモデルは、先頭に「考えた内容」のブロックが入ることがある。"""
+    if response.stop_reason == "refusal":
+        raise AIUnavailable("AIが回答を控えました")
+    text = "".join(b.text for b in response.content if b.type == "text").strip()
+    if not text:
+        raise AIUnavailable(f"返事に文章がありませんでした（{response.stop_reason}）")
+    return text
+
+
+async def send_long(channel, text: str, limit: int = 1900):
+    """Discordの1通の上限（2,000字）を超えないように、行の区切りで分けて送る。"""
+    while text:
+        if len(text) <= limit:
+            part, text = text, ""
+        else:
+            cut = text.rfind("\n", 0, limit)
+            cut = cut if cut > limit // 2 else limit
+            part, text = text[:cut], text[cut:].lstrip("\n")
+        await channel.send(part, allowed_mentions=discord.AllowedMentions.none())
+
+
 ACCOUNTING_SYSTEM = """あなたは日本の税務・経理の専門AIアシスタントです。
 個人事業主・フリーランス向けに、確定申告・経費処理・消費税・インボイス制度などについて
 正確でわかりやすいアドバイスを日本語で提供してください。
+回答はDiscordで読むので、1,500字以内にまとめてください。
 
 回答の最初に必ず以下の形式でJSONを1行だけ出力してください：
 {"complexity": "simple" または "complex", "needs_specialist": true または false}
@@ -317,11 +345,11 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
     try:
         r1 = ai_client.messages.create(
             model=AI_MODEL,
-            max_tokens=800,
+            max_tokens=4096,
             system=ACCOUNTING_SYSTEM,
             messages=[{"role": "user", "content": f"{context}質問：{question}"}],
         )
-        full = r1.content[0].text.strip()
+        full = ai_text(r1)
     except Exception as e:
         logger.error(f"経理AI(Haiku)エラー: {e}")
         return "❌ AIへの接続に失敗しました。しばらく待ってから再試行してください。", "error"
@@ -351,16 +379,20 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
     # Step2: complex なら Sonnet で再回答
     if complexity == "complex":
         try:
-            r2 = ai_client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=1500,
+            # 回答を控えたときは、サーバーが代わりのモデルで答える（公式の推奨設定）
+            r2 = ai_client.beta.messages.create(
+                model=CONFIG["ai"]["expert_model"],
+                max_tokens=16000,
+                output_config={"effort": "low"},  # 会話なので浅めに考え、待ち時間を短くする
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
                 system=ACCOUNTING_SYSTEM.replace(
                     'JSONの後に改行して、実際の回答を書いてください。',
                     'JSONの後に改行して、専門的かつ詳細な回答を書いてください。具体的な数字や法的根拠があれば添えてください。'
                 ),
                 messages=[{"role": "user", "content": f"{context}質問：{question}"}],
             )
-            full2 = r2.content[0].text.strip()
+            full2 = ai_text(r2)
             try:
                 answer = "\n".join(full2.split("\n")[1:]).strip()
             except Exception:
@@ -548,10 +580,11 @@ JSONのみ返してください。"""
     try:
         response = ai_client.messages.create(
             model=AI_MODEL,
-            max_tokens=200,
+            max_tokens=2048,
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        m = re.search(r'\{.*\}', ai_text(response), re.DOTALL)
         if not m:
             return None
         data = json.loads(m.group())
@@ -1007,7 +1040,7 @@ JSONのみ返してください。"""
                 {"type": "text",  "text": prompt},
             ]}],
         )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        m = re.search(r'\{.*\}', ai_text(response), re.DOTALL)
         if not m:
             return None
         data = json.loads(m.group())
@@ -1063,9 +1096,10 @@ async def ask_ai_category_advice(description: str, record: dict | None = None) -
         response = ai_client.messages.create(
             model=AI_MODEL,
             max_tokens=CONFIG["ai"]["category_advice_max_tokens"],
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        return response.content[0].text.strip()
+        return ai_text(response)
     except Exception as e:
         logger.error(f"カテゴリアドバイスエラー: {e}")
         return f"カテゴリの候補：{cats}\nどれが近いか教えてください！"
@@ -1095,10 +1129,11 @@ async def ask_ai_reply_edit(text: str, record: dict) -> dict | None:
     try:
         response = ai_client.messages.create(
             model=AI_MODEL,
-            max_tokens=128,
+            max_tokens=2048,
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        m = re.search(r'\{.*\}', ai_text(response), re.DOTALL)
         if m:
             return json.loads(m.group())
     except Exception as e:
@@ -1439,10 +1474,11 @@ async def parse_date_input(text: str, now: datetime) -> str | None:
 日付のみ返してください。"""
     try:
         response = ai_client.messages.create(
-            model=AI_MODEL, max_tokens=20,
+            model=AI_MODEL, max_tokens=1024,
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        result = response.content[0].text.strip()
+        result = ai_text(response)
         if re.match(r'^\d{4}-\d{2}-\d{2}$', result):
             return result
     except Exception:
@@ -2144,7 +2180,8 @@ async def on_message(message: discord.Message):
             return
         await message.channel.send("🤔 調べています...")
         answer, model_used = await ask_accounting(text_raw, user_id)
-        await message.channel.send(
+        await send_long(
+            message.channel,
             f"📊 **経理AIの回答** （{model_used}）\n\n{answer}\n\n"
             f"*⚠️ 重要な判断は税理士にご確認ください。*"
         )
