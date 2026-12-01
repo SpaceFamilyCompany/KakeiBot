@@ -1187,11 +1187,6 @@ def validate_edit(field: str, raw_value: str, now: datetime) -> tuple[any, str, 
     (new_value, display_value, error_message) を返す。
     error_message が None でなければ失敗。
     """
-    field_labels = {
-        "amount": "金額", "name": "店名", "date": "日付",
-        "category": "カテゴリ", "note": "備考/宛名/但し書き",
-    }
-
     if field == "amount":
         try:
             v = int(str(raw_value).replace(",", "").replace("円", ""))
