@@ -35,6 +35,20 @@ def clean_text(text: str) -> str:
     return text.strip().rstrip("。．.").strip()
 
 
+def _hotwords() -> str:
+    """よく使う言葉に、清掃の設定（seisou.yml）の物件名・別名・グループ名・担当者名を足す。"""
+    names = []
+    try:
+        from seisou import config
+        cfg = config.load()
+        for p in cfg.properties:
+            names += [p.name, *p.aliases, p.cleaner]
+        names += [*cfg.groups, *cfg.cleaners]
+    except Exception:
+        pass  # 清掃の設定がなくても、音声は使える（名前はログに出さない）
+    return "、".join(dict.fromkeys([*HOTWORDS.split("、"), *filter(None, names)]))
+
+
 def _transcribe(audio: bytes, model_name: str) -> str:
     global _model, _model_name
     if _model is None or _model_name != model_name:
@@ -45,8 +59,10 @@ def _transcribe(audio: bytes, model_name: str) -> str:
     # vad_filter: 無音の部分を飛ばす（無音から文章が作られるのを防ぐ）
     segments, _ = _model.transcribe(
         io.BytesIO(audio), language="ja", vad_filter=True,
-        condition_on_previous_text=False, hotwords=HOTWORDS)
-    return clean_text("".join(s.text for s in segments))
+        condition_on_previous_text=False, hotwords=_hotwords())
+    text = clean_text("".join(s.text for s in segments))
+    logger.info(f"🎤 音声を文字にしました（{len(text)}文字）")
+    return text
 
 
 async def transcribe(attachment, model_name: str) -> str:
