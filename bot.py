@@ -726,7 +726,6 @@ def create_annual_summary(year: int, user_id: int = 0) -> Path:
     # ── スタイル共通 ──
     wb = openpyxl.Workbook()
     thin    = Side(style="thin")
-    medium  = Side(style="medium")
     b_thin  = Border(left=thin,   right=thin,   top=thin,   bottom=thin)
     hfill   = PatternFill("solid", fgColor="1F4E79")
     sfill   = PatternFill("solid", fgColor="D6E4F7")
@@ -1192,7 +1191,6 @@ def validate_edit(field: str, raw_value: str, now: datetime) -> tuple[any, str, 
         "amount": "金額", "name": "店名", "date": "日付",
         "category": "カテゴリ", "note": "備考/宛名/但し書き",
     }
-    label = field_labels.get(field, field)
 
     if field == "amount":
         try:
@@ -2289,7 +2287,7 @@ async def on_message(message: discord.Message):
                         edits = [{"field": intent.get("field"), "value": intent.get("value","")}]
                     ok_lines, err_lines = apply_edits(user_id, edits, r_year, r_month, idx, now)
                     if ok_lines:
-                        await message.channel.send(f"✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
+                        await message.channel.send("✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
                     for err in err_lines:
                         await message.channel.send(err)
                     return
@@ -2647,7 +2645,7 @@ async def on_message(message: discord.Message):
             last_ctx["year"], last_ctx["month"], last_ctx["index"], now
         )
         if ok_lines:
-            await message.channel.send(f"✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
+            await message.channel.send("✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
         for err in err_lines:
             await message.channel.send(err)
         return
