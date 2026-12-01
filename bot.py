@@ -1390,6 +1390,32 @@ def schedule_show_intent(text: str) -> dict | None:
     return {"intent": "calendar_show", "calendar": "both", "days": _SHOW_DAYS[m.group(1)]} if m else None
 
 
+# どの入力の途中でも、これだけを送れば抜けられる
+CANCEL_WORDS = {
+    "キャンセル", "中止", "中止して", "やめ", "やめる", "やめて", "取り消し", "取消",
+    "終了", "おわり", "終わり", "終わる", "ストップ", "戻る", "抜ける", "cancel", "exit", "stop", "quit",
+}
+SCHEDULE_TIMEOUT = timedelta(minutes=10)
+
+
+def is_cancel(text: str) -> bool:
+    return text.strip().rstrip("。．.!！").lower() in CANCEL_WORDS
+
+
+def clear_pending(user_id: int) -> bool:
+    """入力中・確認待ちの状態をすべて消す。1つでもあれば True。"""
+    states = (pending_date, pending_delete, pending_confirm, pending_manual, pending_reply_edit,
+              pending_duplicate, pending_schedule, pending_schedule_edit)
+    return any([d.pop(user_id, None) is not None for d in states])
+
+
+def schedule_expired(state: dict, now: datetime) -> bool:
+    """最後の入力から時間がたちすぎていれば True。たっていなければ、入力した時刻を更新する。"""
+    last = state.get("at", now)
+    state["at"] = now
+    return now - last > SCHEDULE_TIMEOUT
+
+
 _calendar_lock = asyncio.Lock()
 
 
@@ -1532,7 +1558,7 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
     elif step_key == "date":
         date_str = await parse_date_input(text, now)
         if not date_str:
-            await message.channel.send("❓ 日付が読み取れませんでした。\n例：5/20、来週月曜、明日")
+            await message.channel.send("❓ 日付が読み取れませんでした。\n例：5/20、来週月曜、明日（やめるときは「中止」）")
             return
         dt = datetime.strptime(date_str, "%Y-%m-%d")
         draft["date"]  = date_str
@@ -1546,7 +1572,7 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
     elif step_key == "start_time":
         time_val, ok = parse_schedule_time(text)
         if not ok:
-            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」）")
+            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」、やめるときは「中止」）")
             return
         draft["start_time"] = time_val
         state["draft"] = draft
@@ -1556,7 +1582,7 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
     elif step_key == "end_time":
         time_val, ok = parse_schedule_time(text)
         if not ok:
-            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」）")
+            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」、やめるときは「中止」）")
             return
         draft["end_time"] = time_val
         state["draft"] = draft
@@ -1932,6 +1958,20 @@ async def on_message(message: discord.Message):
         await bot.process_commands(message)
         return
 
+    # ── 取り消し：どの入力の途中でも抜けられるようにする ──
+    if is_cancel(text_raw):
+        if user_id in onboarding_state:
+            message.content = "キャンセル"  # 初期設定は、下の処理で「スキップ」と同じ扱いにする
+        else:
+            was_accounting = accounting_mode.pop(user_id, None)
+            if clear_pending(user_id):
+                await message.channel.send("❌ 入力を中止しました。")
+            elif was_accounting:
+                await message.channel.send("📒 経理モードを終了しました。通常の家計簿モードに戻ります。")
+            else:
+                await message.channel.send("ℹ️ 今、入力中の操作はありません。使い方は「ヘルプ」と送ってください。")
+            return
+
     # ── 経理モードの切り替えを最優先で処理 ──
     if text_raw in ["経理モード", "けいりもーど", "経理", "会計モード", "終了", "おわり", "exit"]:
         if text_raw in ["終了", "おわり", "exit"] or accounting_mode.get(user_id):
@@ -2020,9 +2060,16 @@ async def on_message(message: discord.Message):
     # ══════════════════════════════════════
     # 予定の入力中・修正中（画像はレシートとして処理する）
     # ══════════════════════════════════════
-    # タイトルを聞いているときに「次の予定」などと送られたら、登録をやめて予定を見せる
+    # 時間がたった入力は取り消し、今のメッセージは普通に処理する
+    for states in (pending_schedule, pending_schedule_edit):
+        if user_id in states and schedule_expired(states[user_id], now):
+            states.pop(user_id)
+            await message.channel.send("⏱️ 時間がたったので、予定の入力を中止しました。")
+
+    # 入力の途中で「次の予定」などと送られたら、登録をやめて予定を見せる
     if (user_id in pending_schedule and schedule_show_intent(text)
-            and pending_schedule[user_id].get("current_step") == "title"):
+            and pending_schedule[user_id].get("current_step")
+            in ("title", "calendar", "date", "start_time", "end_time")):
         pending_schedule.pop(user_id)
         await message.channel.send("📅 予定の登録をやめて、予定を表示します。")
 
@@ -2357,7 +2404,7 @@ async def on_message(message: discord.Message):
 
                 if detected_field:
                     pending_schedule_edit[user_id] = {
-                        "event_id": event_id, "year": r_year,
+                        "at": now, "event_id": event_id, "year": r_year,
                         "month": r_month, "field": detected_field,
                     }
                     label = [k for k, v in field_map.items() if v == detected_field][0]
@@ -2577,11 +2624,11 @@ async def on_message(message: discord.Message):
         return
 
     if text_stripped in ["予定", "スケジュール", "予定登録", "予定追加"]:
-        pending_schedule[user_id] = {"current_step": "title", "draft": {}}
+        pending_schedule[user_id] = {"current_step": "title", "draft": {}, "at": now}
         await message.channel.send(
             "📅 **予定を登録します！**\n\n"
             "📝 タイトルを入力してください：\n例：仕込み、打ち合わせ、定休日\n\n"
-            "（「キャンセル」でいつでも中止できます）"
+            "（「中止」でいつでもやめられます）"
         )
         return
 
@@ -2617,6 +2664,15 @@ async def on_message(message: discord.Message):
                     "月の", "番号", "電話", "ID", "パス", "コード",
                     "持ってきて", "持って来て", "送って", "貸して", "払って",
                     "明日", "あした", "来週", "予定", "かな", "かも", "だろう"]
+    date_and_text = re.fullmatch(r"\d{1,2}(?:/|月)\d{1,2}日?[ 　]+([^0-9０-９]+)", text)
+    if (date_and_text and len(text) < 40 and user_id not in last_record_context
+            and not any(kw in text for kw in QUERY_WORDS + INCOME_WORDS)):
+        await message.channel.send(
+            "❓ 金額がないので、支出としては記録していません。\n"
+            "📅 予定を登録するときは、「**予定**」と送ってください。\n"
+            f"💰 支出を記録するときは、金額も付けてください。例：「{text} 1200円」"
+        )
+        return
     is_short_expense = (
         len(text) < 40
         and bool(_re2.search(r'[0-9０-９]{2,}', text))
