@@ -29,6 +29,7 @@ load_dotenv()
 
 import calendar_manager
 import schedule_manager
+import voice_input
 
 try:
     import nisshi  # 航海日誌モジュール
@@ -85,6 +86,10 @@ def _default_yaml_config() -> dict:
             "receipt_max_tokens": 600,
             "intent_max_tokens": 400,
             "category_advice_max_tokens": 200,
+        },
+        "voice": {
+            "enabled": True,
+            "model": "base",
         },
         "business_profile": "",
         "calendar": {
@@ -183,6 +188,7 @@ last_record_context: dict[int, dict] = {}  # 直近の記録コンテキスト�
 onboarding_state:    dict[int, dict] = {}  # 初回ヒアリング進行中
 pending_duplicate:   dict[int, dict] = {}  # 重複確認待ち
 accounting_mode:     dict[int, bool]  = {}  # 経理モード中のユーザー
+pending_voice:         dict[tuple[int, int], dict] = {}  # 音声の確認待ち（ユーザーとチャンネルごと）
 pending_schedule:      dict[int, dict] = {}  # 予定入力中（ステップ管理）
 pending_schedule_edit: dict[int, dict] = {}  # 予定修正中
 
@@ -1851,9 +1857,60 @@ async def on_ready():
             logger.warning(f"初期設定メッセージ送信失敗: {e}")
 
 
+YES_WORDS = ("はい", "yes", "YES", "うん", "おk", "ok", "OK")
+
+
+async def handle_voice(message: discord.Message) -> bool:
+    """ボイスメッセージを文字にして確認する。ここで処理が終わったら True。
+    「はい」なら message を聞き取った文に置き換えて False を返し、通常の処理に進める。"""
+    if not CONFIG["voice"]["enabled"] or not is_allowed_channel(message.channel.id):
+        return False
+    key = (message.author.id, message.channel.id)
+
+    voice = voice_input.find_voice(message)
+    if voice:
+        pending_voice.pop(key, None)
+        await message.channel.send("🎤 聞き取っています...（少し時間がかかります）")
+        try:
+            text = await voice_input.transcribe(voice, CONFIG["voice"]["model"])
+        except voice_input.VoiceError as e:
+            await message.channel.send(f"⚠️ {e}")
+            return True
+        pending_voice[key] = {"text": text, "reference": message.reference, "at": datetime.now()}
+        await message.channel.send(
+            f"🎤 こう聞き取りました：\n> {text.replace(chr(10), ' ')[:1500]}\n\n"
+            "「**はい**」で実行 / 「**いいえ**」で取り消し\n"
+            "違うときは、正しい内容を文字で送ってください。",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return True
+
+    state = pending_voice.pop(key, None)
+    if not state:
+        return False
+    answer = message.content.strip()
+    if datetime.now() - state["at"] > timedelta(minutes=5):
+        if answer in YES_WORDS or answer == "いいえ":
+            await message.channel.send("⏱️ 確認の時間が過ぎました。もう一度、声で送ってください。")
+            return True
+        return False
+    if answer in YES_WORDS:
+        message.content   = state["text"]
+        message.reference = state["reference"]  # 記録への返信として話した場合も、返信として扱う
+        return False
+    if answer in ("いいえ", "no", "NO", "キャンセル"):
+        await message.channel.send("❌ 取り消しました。")
+        return True
+    return False  # それ以外は、文字での言い直しとして処理する
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
+        return
+
+    # ボイスメッセージ（「はい」のあとは、文字で送ったときと同じ処理に進む）
+    if await handle_voice(message):
         return
 
     user_id  = message.author.id
@@ -2908,6 +2965,7 @@ async def on_message(message: discord.Message):
         await message.channel.send(
             "📖 **家計簿Botの使い方**\n\n"
             "📸 **レシート記録** → 画像を送るだけ\n"
+            "🎤 **声で頼む** → ボイスメッセージを送り、聞き取った内容を確認して「はい」\n"
             "💰 **収入記録** → 「給料15万入った」「収入5000円 副業」\n"
             "📊 **収支確認** → 「今月見せて」「先月の明細」「3月の収支」\n"
             "📂 **カテゴリ別** → 「今月の食費いくら？」「先月の交通費教えて」\n"
