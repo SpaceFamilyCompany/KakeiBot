@@ -13,7 +13,10 @@ import json
 import re
 import base64
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
 import requests
+import yaml
 
 # ── 定数 ────────────────────────────────────────────────
 NOTION_TOKEN      = os.environ["NOTION_TOKEN"]
@@ -22,6 +25,19 @@ HUB_PAGE_ID       = "367945a0ab9a81078c3efd09e8ca4adb"   # 🚀 航海日誌
 MEMO_PAGE_ID      = "367945a0ab9a8177bbbde89ca94e9656"   # 📝 今日のメモ
 
 JST = timezone(timedelta(hours=9))
+
+
+def load_model() -> str:
+    """使うモデル名を、環境変数 KAKEIBO_AI_MODEL → config.yml の ai.model の順に探す。"""
+    model = os.getenv("KAKEIBO_AI_MODEL")
+    if not model:
+        path = Path(__file__).resolve().parent / "config.yml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
+        model = ((config or {}).get("ai") or {}).get("model")
+    if not model:
+        raise RuntimeError("AIモデルが未設定です。config.yml の ai.model か KAKEIBO_AI_MODEL を設定してください。")
+    return model
+
 
 NOTION_HEADERS = {
     "Authorization": f"Bearer {NOTION_TOKEN}",
@@ -247,7 +263,7 @@ def generate_log(today_str, memo_text, yesterday_log, images=None):
             "content-type": "application/json",
         },
         json={
-            "model": "claude-haiku-4-5-20251001",
+            "model": load_model(),
             "max_tokens": 1500,
             "system": system_prompt,
             "messages": [{"role": "user", "content": content}],

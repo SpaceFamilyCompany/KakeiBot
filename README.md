@@ -43,6 +43,7 @@ Kakei-Bot は以下のユーザーを想定して設計されています：
 | ✏️ **修正・削除** | 「金額800円に直して」「最後の記録削除」 | 誤入力の即座修正 |
 | ✍️ **手入力** | 「手入力」で直接入力 | レシートなしの記録に対応 |
 | 📋 **確定申告用 Excel 出力** | 「まとめて」 | 年間ファイル生成。税理士・e-Tax 提出対応 |
+| 📅 **予定の登録・確認** | 「予定」「今週の予定見せて」 | 予定の管理（Googleカレンダー連携は任意） |
 | 💬 **カテゴリ相談** | 「これ何費？」でAIがアドバイス | 迷った時の自動分類提案 |
 
 ---
@@ -59,7 +60,7 @@ Kakei-Bot は以下のユーザーを想定して設計されています：
 
 ### 方法 A：かんたんセットアップ（Windows・非技術者向け）
 
-1. このリポジトリを [ZIP でダウンロード](https://github.com/yousayrock/kakeibot/archive/refs/heads/main.zip) して展開する
+1. このリポジトリを [ZIP でダウンロード](https://github.com/SpaceFamilyCompany/KakeiBot/archive/refs/heads/main.zip) して展開する
 2. `setup.bat` をダブルクリックする
 3. 画面の指示に従って `.env` ファイルに 2 つのキーを入力する
 4. 自動でBot が起動する
@@ -72,8 +73,8 @@ Kakei-Bot は以下のユーザーを想定して設計されています：
 
 ```bash
 # 1. リポジトリをクローン
-git clone https://github.com/yousayrock/kakeibot.git
-cd kakeibot
+git clone https://github.com/SpaceFamilyCompany/KakeiBot.git
+cd KakeiBot
 
 # 2. ライブラリをインストール
 pip install -r requirements.txt
@@ -188,13 +189,23 @@ bot:
 ## 📁 ファイル構成
 
 ```
-kakeibot/
-├── bot.py              # メインコード
-├── config.yml          # カスタマイズ設定
-├── requirements.txt    # 依存ライブラリ
-├── .env.example        # 環境変数テンプレート
-├── setup.bat           # かんたんセットアップ（Windows）
-├── start_bot.bat       # 起動スクリプト（Windows）
+KakeiBot/
+├── bot.py               # メインコード
+├── schedule_manager.py  # 予定の保存・Excel出力
+├── calendar_manager.py  # Googleカレンダー連携（サービスアカウント方式）
+├── drive_sync.py        # Google Driveへのバックアップ・復元（Railway用）
+├── nisshi.py            # 航海日誌（メモをNotionに保存）
+├── daily_log.py         # 航海日誌の自動生成（GitHub Actionsで毎日実行）
+├── seisou/              # 民泊清掃の明細書・請求書・支払明細書
+├── seisou.example.yml   # 清掃帳票の設定テンプレート
+├── config.yml           # カスタマイズ設定
+├── requirements.txt     # 依存ライブラリ
+├── .env.example         # 環境変数テンプレート
+├── setup.bat            # かんたんセットアップ（Windows）
+├── start_bot.bat        # 起動スクリプト（Windows）
+├── tests/               # 自動テスト
+├── docs/                # 紹介ページ（READMEから自動生成）
+├── .github/             # GitHub Actionsの設定とスクリプト
 ├── data/               # 記録データ（自動生成・Gitに含まれません）
 └── output/             # 確定申告用Excel出力先（自動生成）
 ```
@@ -228,13 +239,13 @@ kakeibot/
 - [ ] マルチプラットフォーム対応（Discord / Slack / LINE / Teams）
 - [ ] AI による支出最適化提案
 
-ご希望の機能があれば、[Issues](https://github.com/yousayrock/kakeibot/issues) で提案してください。
+ご希望の機能があれば、[Issues](https://github.com/SpaceFamilyCompany/KakeiBot/issues) で提案してください。
 
 ---
 
 ## 🤝 コントリビューション
 
-- **バグ報告**：[Issues](https://github.com/yousayrock/kakeibot/issues) で詳細を報告
+- **バグ報告**：[Issues](https://github.com/SpaceFamilyCompany/KakeiBot/issues) で詳細を報告
 - **機能リクエスト**：欲しい機能がある場合も Issues へ
 - **プルリクエスト**：コード改良をいただく場合は、まず Issue で相談ください
 
@@ -256,8 +267,8 @@ MIT License — 自由に使用・改造・配布できます。
 
 ## 📞 サポート
 
-- **使い方の質問**：[Discussions](https://github.com/yousayrock/kakeibot/discussions) へ
-- **バグ報告**：[Issues](https://github.com/yousayrock/kakeibot/issues) へ
+- **使い方の質問**：[Discussions](https://github.com/SpaceFamilyCompany/KakeiBot/discussions) へ
+- **バグ報告**：[Issues](https://github.com/SpaceFamilyCompany/KakeiBot/issues) へ
 
 ---
 

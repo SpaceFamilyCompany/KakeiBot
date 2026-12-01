@@ -18,7 +18,7 @@ jobs:
           python-version: "3.12"
 
       - name: 依存関係インストール
-        run: pip install requests
+        run: pip install requests PyYAML
 
       - name: 航海日誌生成
         env:
