@@ -1844,10 +1844,8 @@ async def on_ready():
             ch = bot.get_channel(KAKEIBO_CHANNEL_ID)
             if ch:
                 await ch.send(
-                    "👋 **家計簿Bot へようこそ！初期設定を行います。**\n\n"
-                    "**Q1. 事業の種類を教えてください。**\n"
-                    "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
-                    "「スキップ」で省略（後で「設定」と送ると再設定できます）"
+                    "👋 **家計簿Bot へようこそ！**\n\n"
+                    "「**設定**」と送ると、初期設定（3問）を始めます。"
                 )
         except Exception as e:
             logger.warning(f"初期設定メッセージ送信失敗: {e}")

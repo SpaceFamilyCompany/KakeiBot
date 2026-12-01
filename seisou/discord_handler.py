@@ -70,6 +70,7 @@ async def handle(message: discord.Message) -> bool:
     try:
         cfg = cfgmod.load()
     except cfgmod.ConfigError as e:
+        logger.warning(f"清掃: 設定エラー: {e}")
         await message.channel.send(f"⚠️ {e}")
         return True
 
