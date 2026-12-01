@@ -1,0 +1,2 @@
+# ボイスメッセージ対応（任意）。Windows では Visual C++ ランタイム（x64）も必要
+faster-whisper>=1.2.0,<2.0.0
