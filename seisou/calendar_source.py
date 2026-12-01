@@ -20,10 +20,16 @@ def _event_day(ev: dict) -> date | None:
 
 def fetch_month(calendar_ids: list[str], year: int, month: int) -> list[dict]:
     """{"day", "title", "description"} のリストを返す。同期関数なので to_thread で呼ぶこと。"""
+    import ical_source
+
+    last = calendar.monthrange(year, month)[1]
+    if ical_source.is_configured():
+        events = ical_source.fetch(date(year, month, 1), date(year, month, last))
+        return [{k: e[k] for k in ("day", "title", "description")} for e in events]
+
     import calendar_manager
 
     service = calendar_manager.get_service()
-    last = calendar.monthrange(year, month)[1]
     time_min = datetime(year, month, 1, tzinfo=JST).isoformat()
     time_max = (datetime(year, month, last, tzinfo=JST) + timedelta(days=1)).isoformat()
 
