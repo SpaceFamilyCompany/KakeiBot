@@ -1900,6 +1900,7 @@ async def on_message(message: discord.Message):
                 "name": store_name, "amount": amount,
                 "category": cat, "purpose": purpose,
                 "note": note, "receipt_file": fname if not receipt_saved else None,
+                "user_id": user_id,
             }
             receipt_saved = True
             add_record(record)
@@ -2406,6 +2407,7 @@ async def on_message(message: discord.Message):
                     "amount": first_rec.get("amount",0), "category": first_rec.get("category","その他"),
                     "purpose": first_rec.get("purpose","個人"),
                     "note": user_comment if user_comment else first_rec.get("note",""), "receipt_file": None,
+                    "user_id": user_id,
                 }
                 pending_date[user_id] = {
                     "record": record, "receipt_bytes": image_bytes,
@@ -2487,6 +2489,7 @@ async def on_message(message: discord.Message):
                     "purpose":      purpose,
                     "note":         note,
                     "receipt_file": fname if not receipt_saved else None,
+                    "user_id":      user_id,
                 }
                 receipt_saved = True
                 add_record(record)
