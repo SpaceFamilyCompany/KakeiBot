@@ -1,2 +1,4 @@
 # ボイスメッセージ対応（任意）。Windows では Visual C++ ランタイム（x64）も必要
 faster-whisper>=1.2.0,<2.0.0
+# av 19 は faster-whisper 1.2.1 と合わず、音声を読み込めない
+av>=11,<19

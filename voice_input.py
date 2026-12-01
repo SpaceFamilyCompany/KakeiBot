@@ -13,6 +13,9 @@ logger = logging.getLogger("kakeibo")
 MAX_BYTES   = 10 * 1024 * 1024  # 10MB
 MAX_SECONDS = 120
 
+# よく使う言葉。「明細」を「名前」などと聞き間違えにくくする
+HOTWORDS = "予定、明細、支払明細、請求書、今月、先月、昨日、今日、明日、収支、まとめて、経費、レシート"
+
 _model      = None
 _model_name = ""
 _lock       = asyncio.Lock()
@@ -41,7 +44,8 @@ def _transcribe(audio: bytes, model_name: str) -> str:
         _model_name = model_name
     # vad_filter: 無音の部分を飛ばす（無音から文章が作られるのを防ぐ）
     segments, _ = _model.transcribe(
-        io.BytesIO(audio), language="ja", vad_filter=True, condition_on_previous_text=False)
+        io.BytesIO(audio), language="ja", vad_filter=True,
+        condition_on_previous_text=False, hotwords=HOTWORDS)
     return clean_text("".join(s.text for s in segments))
 
 
