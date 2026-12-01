@@ -25,6 +25,11 @@ def _available() -> bool:
     return bool(GOOGLE_SA_JSON)
 
 
+def is_available() -> bool:
+    """サービスアカウントが設定されていれば True"""
+    return _available()
+
+
 def get_service():
     global _service
     if _service:
@@ -86,34 +91,63 @@ def delete_event(calendar_id: str, event_id: str) -> bool:
         return False
 
 
+def _to_event(item: dict, calendar_id: str) -> dict:
+    start = item.get("start", {})
+    return {
+        "id": item.get("id"), "title": item.get("summary", "無題"),
+        "start": start.get("dateTime") or start.get("date", ""),
+        "calendar_id": calendar_id,
+        "description": item.get("description", ""),
+    }
+
+
+def _list_events(calendar_id: str, time_min: datetime, time_max: datetime) -> list:
+    result = get_service().events().list(
+        calendarId=calendar_id,
+        timeMin=time_min.isoformat(), timeMax=time_max.isoformat(),
+        singleEvents=True, orderBy="startTime",
+    ).execute()
+    return [_to_event(e, calendar_id) for e in result.get("items", [])]
+
+
+def get_events(calendar_id: str, days: int = 7) -> list:
+    """1つのカレンダーの予定を取得する。失敗したら例外を出す（「予定なし」と区別するため）。"""
+    now = datetime.now(JST)
+    return _list_events(calendar_id, now, now + timedelta(days=days))
+
+
 def get_upcoming_events(calendar_ids: list, days: int = 7) -> list:
     """今後の予定を取得する"""
     if not _available():
         return []
-    now = datetime.now(JST)
-    time_min = now.isoformat()
-    time_max = (now + timedelta(days=days)).isoformat()
     events = []
-    service = get_service()
     for cal_id in calendar_ids:
         try:
-            result = service.events().list(
-                calendarId=cal_id,
-                timeMin=time_min, timeMax=time_max,
-                singleEvents=True, orderBy="startTime"
-            ).execute()
-            for e in result.get("items", []):
-                start = e.get("start", {})
-                dt_str = start.get("dateTime") or start.get("date", "")
-                events.append({
-                    "id": e.get("id"), "title": e.get("summary", "無題"),
-                    "start": dt_str, "calendar_id": cal_id,
-                    "description": e.get("description", "")
-                })
+            events.extend(get_events(cal_id, days))
         except Exception as ex:
             logger.warning(f"カレンダー取得失敗 {cal_id}: {ex}")
     events.sort(key=lambda x: x["start"])
     return events
+
+
+def get_upcoming_for_reminder(calendar_ids: list, minutes_ahead: int = 30) -> list:
+    """約 minutes_ahead 分後に始まる予定を取得する（終日の予定と、開始済みの予定は除く）"""
+    if not _available():
+        return []
+    target = datetime.now(JST) + timedelta(minutes=minutes_ahead)
+    window_start, window_end = target - timedelta(minutes=1), target + timedelta(minutes=1)
+    upcoming = []
+    for cal_id in calendar_ids:
+        try:
+            for event in _list_events(cal_id, window_start, window_end):
+                if "T" not in event["start"]:
+                    continue
+                start = datetime.fromisoformat(event["start"].replace("Z", "+00:00"))
+                if window_start <= start <= window_end:
+                    upcoming.append(event)
+        except Exception as ex:
+            logger.warning(f"リマインダー確認失敗 {cal_id}: {ex}")
+    return upcoming
 
 
 def format_event(event: dict) -> str:

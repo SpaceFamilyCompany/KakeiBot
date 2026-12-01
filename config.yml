@@ -42,7 +42,7 @@ categories:
 # 通常は変更不要です。
 ai:
   model: claude-haiku-4-5-20251001
-  receipt_max_tokens: 512
+  receipt_max_tokens: 600
   intent_max_tokens: 400
   category_advice_max_tokens: 200
 
@@ -54,14 +54,18 @@ business_profile: ""
 
 # ── Googleカレンダー設定 ────────────────────────────────────
 calendar:
-  # お店用カレンダーID
-  # GoogleカレンダーのURLまたは設定→マイカレンダー→「カレンダーの設定」から確認
-  # 例: xxxxx@group.calendar.google.com
-  # 個人のメインカレンダーの場合は "primary" のまま
-  shop_calendar_id: "primary"
+  # サービスアカウント方式で連携します（.env の GOOGLE_SERVICE_ACCOUNT_JSON が必要）。
+  # 使うカレンダーは、サービスアカウントのメールアドレスに
+  # 「予定の変更」の権限で共有してください。
+  # ※ "primary" は使えません（サービスアカウント自身のカレンダーを指すため）。
+  # ※ 環境変数 SHOP_CALENDAR_ID / PERSONAL_CALENDAR_ID があれば、そちらを優先します。
 
-  # 個人用カレンダーID（メインのGoogleカレンダーは "primary"）
-  personal_calendar_id: "primary"
+  # お店用カレンダーID（Googleカレンダーの「設定と共有」→「カレンダーの統合」で確認）
+  # 例: xxxxx@group.calendar.google.com
+  shop_calendar_id: ""
+
+  # 個人用カレンダーID（メインのカレンダーは自分の Gmail アドレス）
+  personal_calendar_id: ""
 
   # Discordリマインダーを送るユーザーID
   # DiscordでユーザーIDを確認：設定→詳細設定→開発者モードをオン→自分のアイコンを右クリック→IDをコピー

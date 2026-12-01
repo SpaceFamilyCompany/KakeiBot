@@ -13,7 +13,7 @@ import base64
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import discord
 from discord.ext import commands, tasks
@@ -22,6 +22,13 @@ import anthropic
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 import aiohttp
+import yaml
+
+# 下のモジュールは import した時点で環境変数を読むので、先に .env を読み込む
+load_dotenv()
+
+import calendar_manager
+import schedule_manager
 
 try:
     import nisshi  # 航海日誌モジュール
@@ -38,8 +45,6 @@ try:
 except ImportError:
     drive_sync = None
 
-load_dotenv()
-
 DISCORD_TOKEN      = os.getenv("DISCORD_TOKEN")
 ANTHROPIC_KEY      = os.getenv("ANTHROPIC_API_KEY")
 KAKEIBO_DIR        = Path(os.getenv("KAKEIBO_DIR", "data"))
@@ -54,10 +59,86 @@ STATE_PATH  = KAKEIBO_DIR / "state.json"   # 再起動時の状態復元用
 
 ai_client = anthropic.Anthropic(api_key=ANTHROPIC_KEY)
 
-CATEGORIES = [
-    "食費", "交通費", "通信費", "消耗品費", "仕事経費",
-    "光熱費", "医療費", "娯楽費", "外食費", "衣服費", "日用品", "その他",
-]
+
+# ────────────────────────────────────────────
+# 設定（config.yml：利用者が編集する設定）
+# ※ Botが書き込む設定は config.json（load_config / save_config）
+# ────────────────────────────────────────────
+
+CONFIG_YML_PATH = Path(__file__).resolve().parent / "config.yml"
+
+
+def _default_yaml_config() -> dict:
+    return {
+        "bot": {
+            "allowed_channels": [],
+            "log_file": "kakeibo.log",
+            "log_max_bytes": 200_000,
+            "log_backup_count": 2,
+        },
+        "categories": [
+            "食費", "交通費", "通信費", "消耗品費", "仕事経費",
+            "光熱費", "医療費", "娯楽費", "外食費", "衣服費", "日用品", "その他",
+        ],
+        "ai": {
+            "model": "claude-haiku-4-5-20251001",
+            "receipt_max_tokens": 600,
+            "intent_max_tokens": 400,
+            "category_advice_max_tokens": 200,
+        },
+        "business_profile": "",
+        "calendar": {
+            "shop_calendar_id": "",
+            "personal_calendar_id": "",
+            "reminder_discord_user_id": "",
+            "reminder_minutes": 30,
+        },
+    }
+
+
+def load_yaml_config(path: Path = CONFIG_YML_PATH) -> dict:
+    """config.yml を読む。書かれていない項目は初期値で補う。"""
+    if not path.exists():
+        print("⚠️  config.yml が見つかりません。デフォルト設定で起動します。")
+        return _default_yaml_config()
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    for section, values in _default_yaml_config().items():
+        if loaded.get(section) is None:
+            loaded[section] = values
+        elif isinstance(values, dict):
+            for k, v in values.items():
+                if loaded[section].get(k) is None:
+                    loaded[section][k] = v
+    return loaded
+
+
+def _calendar_id(env_name: str, config_key: str) -> str:
+    """カレンダーIDを環境変数 → config.yml の順に探す。
+    サービスアカウントの "primary" は利用者のカレンダーではないので、未設定として扱う。"""
+    cal_id = (os.getenv(env_name) or str(CONFIG["calendar"][config_key])).strip()
+    return "" if cal_id == "primary" else cal_id
+
+
+CONFIG     = load_yaml_config()
+CATEGORIES = CONFIG["categories"]
+AI_MODEL   = os.getenv("KAKEIBO_AI_MODEL") or CONFIG["ai"]["model"]
+ALLOWED_CHANNELS: list[int] = [int(c) for c in CONFIG["bot"]["allowed_channels"]]
+if KAKEIBO_CHANNEL_ID and ALLOWED_CHANNELS and KAKEIBO_CHANNEL_ID not in ALLOWED_CHANNELS:
+    ALLOWED_CHANNELS.append(KAKEIBO_CHANNEL_ID)
+
+# カレンダー設定
+SHOP_CALENDAR_ID     = _calendar_id("SHOP_CALENDAR_ID", "shop_calendar_id")
+PERSONAL_CALENDAR_ID = _calendar_id("PERSONAL_CALENDAR_ID", "personal_calendar_id")
+REMINDER_USER_ID     = CONFIG["calendar"]["reminder_discord_user_id"] or None
+REMINDER_MINUTES     = int(CONFIG["calendar"]["reminder_minutes"])
+
+
+def is_allowed_channel(channel_id: int) -> bool:
+    """config.yml の allowed_channels と環境変数 KAKEIBO_CHANNEL_ID で動作チャンネルを決める。"""
+    if ALLOWED_CHANNELS:
+        return channel_id in ALLOWED_CHANNELS
+    return not KAKEIBO_CHANNEL_ID or channel_id == KAKEIBO_CHANNEL_ID
+
 
 # ────────────────────────────────────────────
 # ログ設定
@@ -66,7 +147,10 @@ CATEGORIES = [
 logger = logging.getLogger("kakeibo")
 logger.setLevel(logging.INFO)
 
-_handler = RotatingFileHandler("kakeibo.log", maxBytes=200_000, backupCount=2, encoding="utf-8")
+_handler = RotatingFileHandler(
+    CONFIG["bot"]["log_file"], maxBytes=CONFIG["bot"]["log_max_bytes"],
+    backupCount=CONFIG["bot"]["log_backup_count"], encoding="utf-8",
+)
 _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
 logger.addHandler(_handler)
 
@@ -99,6 +183,8 @@ last_record_context: dict[int, dict] = {}  # 直近の記録コンテキスト�
 onboarding_state:    dict[int, dict] = {}  # 初回ヒアリング進行中
 pending_duplicate:   dict[int, dict] = {}  # 重複確認待ち
 accounting_mode:     dict[int, bool]  = {}  # 経理モード中のユーザー
+pending_schedule:      dict[int, dict] = {}  # 予定入力中（ステップ管理）
+pending_schedule_edit: dict[int, dict] = {}  # 予定修正中
 
 
 # ────────────────────────────────────────────
@@ -219,7 +305,7 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
     # Step1: Haiku で高速回答
     try:
         r1 = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=AI_MODEL,
             max_tokens=800,
             system=ACCOUNTING_SYSTEM,
             messages=[{"role": "user", "content": f"{context}質問：{question}"}],
@@ -279,7 +365,8 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
 
 def get_business_profile() -> str:
     """analyze_receipt に渡す事業プロフィール文を返す。未設定は空文字。"""
-    return load_config().get("business_profile", "")
+    # 「設定」で答えた内容を優先し、なければ config.yml を使う
+    return load_config().get("business_profile") or CONFIG["business_profile"]
 
 def is_onboarding_done() -> bool:
     # Railway環境では環境変数で管理（ファイルは再起動で消える）
@@ -449,7 +536,7 @@ async def parse_manual_ai(text: str, now: datetime) -> dict | None:
 JSONのみ返してください。"""
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=AI_MODEL,
             max_tokens=200,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -593,6 +680,17 @@ def create_annual_summary(year: int, user_id: int = 0) -> Path:
         "食費":     "消耗品費",
         "医療費":   "雑費",
         "その他":   "雑費",
+        # config.yml の経費カテゴリ
+        "仕入・消耗品費": "消耗品費",
+        "水道光熱費":     "水道光熱費",
+        "広告宣伝費":     "広告宣伝費",
+        "外注費":         "外注工賃",
+        "旅費交通費":     "旅費交通費",
+        "修繕費":         "修繕費",
+        "地代家賃":       "地代家賃",
+        "保険料":         "損害保険料",
+        "接待交際費":     "接待交際費",
+        "その他経費":     "雑費",
     }
     EXPENSE_ITEMS: list[str] = [
         "租税公課", "荷造運賃", "水道光熱費", "旅費交通費", "通信費",
@@ -892,8 +990,8 @@ async def analyze_receipt(image_bytes: bytes, media_type: str) -> dict | None:
 JSONのみ返してください。"""
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=600,
+            model=AI_MODEL,
+            max_tokens=CONFIG["ai"]["receipt_max_tokens"],
             messages=[{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}},
                 {"type": "text",  "text": prompt},
@@ -979,6 +1077,16 @@ async def ask_ai_intent(text: str, now: datetime, last_ctx: dict | None) -> dict
 "category_advice" … 「これ何費？」「どのカテゴリ？」「経費になる？」などカテゴリの相談
   → {{"intent":"category_advice","description":"相談内容をそのまま"}}
 
+"calendar_add" … 予定を追加したい（カレンダーに入れて、登録して、スケジュールに追加）
+  → {{"intent":"calendar_add"}}
+
+"calendar_show" … 予定を確認したい（スケジュール見せて、今週の予定は、カレンダー確認）
+  calendar: shop=お店、personal=個人、both=両方
+  → {{"intent":"calendar_show","calendar":"both","days":7}}
+
+"calendar_delete" … 予定を消したい・削除したい
+  → {{"intent":"calendar_delete","calendar":"both"}}
+
 "unknown" … 挨拶など全く関係ないメッセージ
   → {{"intent":"unknown"}}
 
@@ -986,8 +1094,8 @@ JSONのみ返してください。"""
 
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=400,
+            model=AI_MODEL,
+            max_tokens=CONFIG["ai"]["intent_max_tokens"],
             messages=[{"role": "user", "content": prompt}],
         )
         m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
@@ -1026,8 +1134,8 @@ async def ask_ai_category_advice(description: str, record: dict | None = None) -
 
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=200,
+            model=AI_MODEL,
+            max_tokens=CONFIG["ai"]["category_advice_max_tokens"],
             messages=[{"role": "user", "content": prompt}],
         )
         return response.content[0].text.strip()
@@ -1059,7 +1167,7 @@ async def ask_ai_reply_edit(text: str, record: dict) -> dict | None:
 
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=AI_MODEL,
             max_tokens=128,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -1272,6 +1380,355 @@ def record_confirm_msg(record: dict) -> str:
 # ────────────────────────────────────────────
 
 # ────────────────────────────────────────────
+# スケジュール・Googleカレンダー
+# ────────────────────────────────────────────
+
+_calendar_lock = asyncio.Lock()
+
+
+async def run_calendar(func, *args, **kwargs):
+    """カレンダーAPIを別スレッドで1件ずつ呼ぶ（Botを止めないため。接続は同時に使えない）。"""
+    async with _calendar_lock:
+        return await asyncio.to_thread(func, *args, **kwargs)
+
+
+def calendar_ready(calendar_id: str) -> bool:
+    return bool(calendar_id) and calendar_manager.is_available()
+
+
+def schedule_dir(user_id: int) -> Path:
+    """予定の保存先。家計簿の記録と同じく、ユーザーごとに分ける。"""
+    return KAKEIBO_DIR / str(user_id)
+
+
+async def save_schedule_change(user_id: int, func, *args):
+    """予定を変更し、書き換わった月の schedule.json を Drive にバックアップする。"""
+    base   = schedule_dir(user_id)
+    before = {p: p.stat().st_mtime_ns for p in base.glob("*/*/schedule.json")}
+    result = func(base, *args)
+    if drive_sync:
+        for p in base.glob("*/*/schedule.json"):
+            if before.get(p) != p.stat().st_mtime_ns:
+                year, month = p.parent.parent.name, p.parent.name[:2]
+                await asyncio.to_thread(drive_sync.upload, p, f"{user_id}/{year}/{month}/schedule")
+    return result
+
+
+def move_schedule_date(base: Path, year: int, month: int, event_id: str, date_str: str) -> dict | None:
+    """予定の日付を変える。月が変わるときは、保存先の月も移す。"""
+    event = next((s for s in schedule_manager.load_schedules(base, year, month)
+                  if s.get("id") == event_id), None)
+    if event is None:
+        return None
+    dt  = datetime.strptime(date_str, "%Y-%m-%d")
+    new = {**event, "date": date_str, "year": dt.year, "month": dt.month}
+    if (dt.year, dt.month) == (year, month):
+        schedule_manager.update_schedule_by_id(base, year, month, event_id, new)
+        return new
+    # 途中で失敗しても予定が消えないよう、移動先に書いてから元を消す
+    target = schedule_manager.load_schedules(base, dt.year, dt.month) + [new]
+    schedule_manager.save_schedules(base, dt.year, dt.month, target)
+    schedule_manager.update_excel_schedule(base, dt.year, dt.month, target)
+    schedule_manager.delete_schedule_by_id(base, year, month, event_id)
+    return new
+
+
+def parse_schedule_time(text: str) -> tuple[str, bool]:
+    """(時刻, 読み取れたか) を返す。「なし」は空文字。"""
+    if text.strip() in ("なし", "スキップ", "skip", "none"):
+        return "", True
+    value = schedule_manager.parse_time_str(text)
+    try:
+        datetime.strptime(value or "", "%H:%M")
+    except ValueError:
+        return "", False
+    return value, True
+
+
+async def parse_date_input(text: str, now: datetime) -> str | None:
+    """日付テキストをYYYY-MM-DDに変換（AI使用）"""
+    text = text.strip()
+
+    # 直接入力（M/D or M-D）
+    m = re.match(r'^(\d{1,2})[/\-](\d{1,2})$', text)
+    if m:
+        try:
+            dt = datetime(now.year, int(m.group(1)), int(m.group(2)))
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
+    # 「M月D日」形式
+    m = re.match(r'^(\d{1,2})月(\d{1,2})日$', text)
+    if m:
+        try:
+            dt = datetime(now.year, int(m.group(1)), int(m.group(2)))
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
+    # 「今日」「明日」「明後日」
+    shortcuts = {"今日": 0, "本日": 0, "明日": 1, "あした": 1, "明後日": 2, "あさって": 2}
+    if text in shortcuts:
+        return (now + timedelta(days=shortcuts[text])).strftime("%Y-%m-%d")
+
+    # AIで変換
+    prompt = f"""今日：{now.strftime('%Y-%m-%d')}（{schedule_manager.WEEKDAY_JP[now.weekday()]}曜日）
+「{text}」を YYYY-MM-DD 形式に変換してください。
+変換できない場合は「null」と返してください。
+日付のみ返してください。"""
+    try:
+        response = ai_client.messages.create(
+            model=AI_MODEL, max_tokens=20,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        result = response.content[0].text.strip()
+        if re.match(r'^\d{4}-\d{2}-\d{2}$', result):
+            return result
+    except Exception:
+        pass
+    return None
+
+
+async def handle_schedule_step(message: discord.Message, state: dict, text: str, now: datetime):
+    """スケジュール入力の各ステップを処理"""
+    user_id  = message.author.id
+    step_key = state.get("current_step", "title")
+
+    # キャンセル
+    if text in ("キャンセル", "やめ", "cancel"):
+        pending_schedule.pop(user_id, None)
+        await message.channel.send("❌ 予定の登録をキャンセルしました。")
+        return
+
+    draft = state.get("draft", {})
+
+    if step_key == "title":
+        draft["title"] = text
+        state["draft"] = draft
+        state["current_step"] = "calendar"
+        await message.channel.send("🏪 カレンダーの種類を選んでください：\n「**お店**」または「**個人**」")
+
+    elif step_key == "calendar":
+        if "お店" in text or "店" in text or "shop" in text.lower():
+            draft["calendar"] = "shop"
+        else:
+            draft["calendar"] = "personal"
+        state["draft"] = draft
+        state["current_step"] = "date"
+        cal_name = "お店" if draft["calendar"] == "shop" else "個人"
+        await message.channel.send(f"✅ **{cal_name}**カレンダーに設定しました。\n\n📅 日付を入力してください：\n例：5/20、来週月曜、明日")
+
+    elif step_key == "date":
+        date_str = await parse_date_input(text, now)
+        if not date_str:
+            await message.channel.send("❓ 日付が読み取れませんでした。\n例：5/20、来週月曜、明日")
+            return
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        draft["date"]  = date_str
+        draft["year"]  = dt.year
+        draft["month"] = dt.month
+        state["draft"] = draft
+        state["current_step"] = "start_time"
+        weekday = schedule_manager.WEEKDAY_JP[dt.weekday()]
+        await message.channel.send(f"✅ **{dt.month}/{dt.day}（{weekday}）**に設定しました。\n\n⏰ 開始時間は？（スキップは「なし」）\n例：10:00、10時、10時30分")
+
+    elif step_key == "start_time":
+        time_val, ok = parse_schedule_time(text)
+        if not ok:
+            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」）")
+            return
+        draft["start_time"] = time_val
+        state["draft"] = draft
+        state["current_step"] = "end_time"
+        await message.channel.send("⏰ 終了時間は？（スキップは「なし」）\n例：14:00、14時")
+
+    elif step_key == "end_time":
+        time_val, ok = parse_schedule_time(text)
+        if not ok:
+            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」）")
+            return
+        draft["end_time"] = time_val
+        state["draft"] = draft
+        state["current_step"] = "location"
+        await message.channel.send("📍 場所は？（スキップは「なし」）\n例：お店、会議室A")
+
+    elif step_key == "location":
+        if text not in ("なし", "スキップ", "skip", "none", ""):
+            draft["location"] = text
+        else:
+            draft["location"] = ""
+        state["draft"] = draft
+        state["current_step"] = "memo"
+        await message.channel.send("📝 メモ・詳細は？（スキップは「なし」）")
+
+    elif step_key == "memo":
+        if text not in ("なし", "スキップ", "skip", "none", ""):
+            draft["memo"] = text
+        else:
+            draft["memo"] = ""
+        state["draft"] = draft
+        state["current_step"] = "reminder_minutes"
+        await message.channel.send("⏰ リマインダーは何分前に通知しますか？（スキップは「なし」）\n例：30、60")
+
+    elif step_key == "reminder_minutes":
+        if text in ("なし", "スキップ", "skip", "none", ""):
+            draft["reminder_minutes"] = REMINDER_MINUTES
+        else:
+            try:
+                draft["reminder_minutes"] = int(re.sub(r'[^\d]', '', text))
+            except ValueError:
+                draft["reminder_minutes"] = REMINDER_MINUTES
+        state["draft"] = draft
+        state["current_step"] = "recurrence"
+        await message.channel.send("🔁 繰り返しはありますか？\n「**なし**」「**毎日**」「**毎週**」「**毎月**」")
+
+    elif step_key == "recurrence":
+        if "毎日" in text or "daily" in text.lower():
+            draft["recurrence"] = "daily"
+        elif "毎週" in text or "weekly" in text.lower():
+            draft["recurrence"] = "weekly"
+        elif "毎月" in text or "monthly" in text.lower():
+            draft["recurrence"] = "monthly"
+        else:
+            draft["recurrence"] = "none"
+        state["draft"] = draft
+        state["current_step"] = "confirm"
+
+        # 確認メッセージ
+        confirm_text = schedule_manager.format_schedule_confirm(draft)
+        await message.channel.send(
+            f"✅ 内容を確認してください：\n{confirm_text}\n"
+            f"「**はい**」で登録 / 「**いいえ**」でキャンセル / 「**修正**」で最初から"
+        )
+
+    elif step_key == "confirm":
+        if text in ("はい", "yes", "YES", "うん", "ok", "OK", "おk"):
+            draft["id"] = schedule_manager.make_event_id(draft["date"], draft["title"])
+
+            # 先に入力中の状態を消す（連続の「はい」で二重登録しないように）
+            pending_schedule.pop(user_id, None)
+
+            # Googleカレンダーに追加
+            google_event_id = None
+            cal_id = SHOP_CALENDAR_ID if draft.get("calendar") == "shop" else PERSONAL_CALENDAR_ID
+            if not calendar_ready(cal_id):
+                gcal_status = "ℹ️ Googleカレンダーは未設定のため、Botの中だけに保存しました。"
+            else:
+                try:
+                    start_time = draft.get("start_time") or "09:00"
+                    end_time   = draft.get("end_time")
+                    start_dt = datetime.fromisoformat(f"{draft['date']}T{start_time}:00")
+                    end_dt   = datetime.fromisoformat(f"{draft['date']}T{end_time}:00") if end_time else None
+                    event = await run_calendar(
+                        calendar_manager.add_event,
+                        calendar_id=cal_id, title=draft["title"],
+                        start_dt=start_dt, end_dt=end_dt,
+                        description=draft.get("memo", ""),
+                        reminder_minutes=draft.get("reminder_minutes", REMINDER_MINUTES),
+                    )
+                    google_event_id = event.get("id")
+                    gcal_status = "✅ Googleカレンダーにも追加しました！"
+                except Exception as e:
+                    logger.warning(f"Googleカレンダー追加エラー: {e}")
+                    gcal_status = "⚠️ Googleカレンダーへの追加に失敗しました（Botの中には保存しました）。"
+
+            draft["google_event_id"] = google_event_id
+            draft["google_calendar_id"] = cal_id if google_event_id else ""
+
+            # ローカル保存
+            await save_schedule_change(user_id, schedule_manager.add_schedule, draft)
+
+            confirm_text = schedule_manager.format_schedule_confirm(draft)
+            await message.channel.send(
+                f"✅ 予定を登録しました！\n{confirm_text}\n{gcal_status}\n"
+                f"↩️ このメッセージに返信すると予定を修正・削除できます\n"
+                f"||[schedule_id:{draft['id']}:{draft['year']}:{draft['month']}]||"
+            )
+            logger.info(f"📅 予定登録完了: {draft['title']} {draft['date']}")
+
+        elif text in ("修正", "やり直し"):
+            state["current_step"] = "title"
+            state["draft"] = {}
+            await message.channel.send("✏️ 最初からやり直します。\n\n📝 タイトルを入力してください：")
+
+        else:
+            pending_schedule.pop(user_id, None)
+            await message.channel.send("❌ キャンセルしました。")
+
+
+async def parse_calendar_intent(text: str, now: datetime) -> dict | None:
+    """自然言語の予定テキストをAIで解析してカレンダーイベント情報に変換"""
+    prompt = f"""ユーザーの入力からGoogleカレンダーに登録する予定情報を抽出してJSONで返してください。
+
+今日：{now.strftime('%Y-%m-%d')}（{now.strftime('%H:%M')}）
+
+【ユーザーの入力】
+{text}
+
+【返すJSON形式】
+{{
+  "title": "予定のタイトル",
+  "date": "YYYY-MM-DD",
+  "start_time": "HH:MM（24時間表記。不明な場合はnull）",
+  "end_time": "HH:MM（24時間表記。不明な場合はnull）",
+  "calendar": "shop（お店・仕事関係）またはpersonal（個人・プライベート）",
+  "description": "詳細・メモ（あれば）",
+  "reminder_minutes": 30
+}}
+
+- 「来週月曜」「明後日」などは今日の日付から計算してYYYY-MM-DDに変換してください
+- 時間が不明な場合はnullにしてください
+- JSONのみ返してください"""
+
+    try:
+        response = ai_client.messages.create(
+            model=AI_MODEL,
+            max_tokens=300,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        if m:
+            return json.loads(m.group())
+    except Exception as e:
+        logger.error(f"カレンダー解析エラー: {e}")
+    return None
+
+
+_reminded: dict[tuple, datetime] = {}  # 通知済みの予定（同じ予定を2回通知しない）
+
+
+@tasks.loop(minutes=1)
+async def reminder_task():
+    """1分ごとにカレンダーをチェックしてDiscordにリマインダーを送る"""
+    try:
+        names: dict[str, str] = {}
+        for cal_id, name in ((SHOP_CALENDAR_ID, "お店"), (PERSONAL_CALENDAR_ID, "個人")):
+            if cal_id:
+                names.setdefault(cal_id, name)
+        now = datetime.now()
+        for key in [k for k, t in _reminded.items() if now - t > timedelta(hours=1)]:
+            _reminded.pop(key)
+
+        upcoming = await run_calendar(
+            calendar_manager.get_upcoming_for_reminder, list(names), REMINDER_MINUTES)
+        for event in upcoming:
+            key = (event["calendar_id"], event["id"], event["start"])
+            if key in _reminded:
+                continue
+            user = await bot.fetch_user(int(REMINDER_USER_ID))
+            await user.send(
+                f"⏰ **リマインダー**\n"
+                f"【{names[event['calendar_id']]}カレンダー】\n"
+                f"{calendar_manager.format_event(event)} が約{REMINDER_MINUTES}分後に始まります！"
+            )
+            _reminded[key] = now
+            logger.info("⏰ リマインダー送信")
+    except Exception as e:
+        logger.error(f"リマインダーエラー: {e}")
+
+
+# ────────────────────────────────────────────
 # 定期タスク（毎日0時）
 # ────────────────────────────────────────────
 
@@ -1323,7 +1780,7 @@ async def on_message_delete(message: discord.Message):
     """Botの確認メッセージが削除されたら対応するレコードも削除する。"""
     if message.author != bot.user:
         return
-    if KAKEIBO_CHANNEL_ID and message.channel.id != KAKEIBO_CHANNEL_ID:
+    if not is_allowed_channel(message.channel.id):
         return
 
     content  = message.content or ""
@@ -1377,11 +1834,15 @@ async def on_ready():
 
     logger.info(f"✅ Bot起動: {bot.user}")
     print(f"✅ 家計簿Bot起動しました: {bot.user}")
-    if not KAKEIBO_CHANNEL_ID:
+    if not KAKEIBO_CHANNEL_ID and not ALLOWED_CHANNELS:
         print("⚠️  警告: KAKEIBO_CHANNEL_ID が未設定です。全チャンネルで動作するためAPI消費が増えます。")
         print("    .env に KAKEIBO_CHANNEL_ID=チャンネルID を設定することを強く推奨します。")
     if not daily_check.is_running():
         daily_check.start()
+    if (REMINDER_USER_ID and not reminder_task.is_running()
+            and (calendar_ready(SHOP_CALENDAR_ID) or calendar_ready(PERSONAL_CALENDAR_ID))):
+        reminder_task.start()
+        logger.info("⏰ リマインダータスク開始")
     if not is_onboarding_done() and KAKEIBO_CHANNEL_ID:
         try:
             ch = bot.get_channel(KAKEIBO_CHANNEL_ID)
@@ -1455,7 +1916,7 @@ async def on_message(message: discord.Message):
             pass
 
     # ── チャンネル制限 ──
-    if KAKEIBO_CHANNEL_ID and message.channel.id != KAKEIBO_CHANNEL_ID:
+    if not is_allowed_channel(message.channel.id):
         await bot.process_commands(message)
         return
 
@@ -1545,10 +2006,91 @@ async def on_message(message: discord.Message):
             return
 
     # ══════════════════════════════════════
+    # 予定の入力中・修正中（画像はレシートとして処理する）
+    # ══════════════════════════════════════
+    if user_id in pending_schedule and text and not message.attachments:
+        await handle_schedule_step(message, pending_schedule[user_id], text, now)
+        return
+
+    if user_id in pending_schedule_edit and text:
+        state    = pending_schedule_edit.pop(user_id)
+        event_id = state["event_id"]
+        year     = state["year"]
+        month    = state["month"]
+        field    = state["field"]
+
+        if text in ("キャンセル", "やめ"):
+            await message.channel.send("❌ 修正をキャンセルしました。")
+            return
+
+        # フィールド別に変換
+        update_val = text
+        if field == "start_time" or field == "end_time":
+            update_val, ok = parse_schedule_time(text)
+            if not ok:
+                pending_schedule_edit[user_id] = state
+                await message.channel.send("❓ 時間が読み取れませんでした。例：10:00、10時30分（「キャンセル」で中止）")
+                return
+        elif field == "date":
+            update_val = await parse_date_input(text, now)
+            if not update_val:
+                pending_schedule_edit[user_id] = state
+                await message.channel.send("❓ 日付が読み取れませんでした。")
+                return
+        elif field == "reminder_minutes":
+            try:
+                update_val = int(re.sub(r'[^\d]', '', text))
+            except ValueError:
+                update_val = REMINDER_MINUTES
+        elif field == "calendar":
+            update_val = "shop" if "お店" in text else "personal"
+        elif field == "recurrence":
+            mapping = {"毎日": "daily", "毎週": "weekly", "毎月": "monthly", "なし": "none"}
+            update_val = mapping.get(text, "none")
+
+        if field == "date":
+            moved = await save_schedule_change(user_id, move_schedule_date, year, month, event_id, update_val)
+            ok = moved is not None
+            if moved:
+                year, month = moved["year"], moved["month"]
+        else:
+            ok = await save_schedule_change(
+                user_id, schedule_manager.update_schedule_by_id, year, month, event_id, {field: update_val})
+        if ok:
+            field_labels = {
+                "title": "タイトル", "date": "日付", "start_time": "開始時間",
+                "end_time": "終了時間", "location": "場所", "memo": "メモ",
+                "reminder_minutes": "リマインダー", "calendar": "カレンダー", "recurrence": "繰り返し"
+            }
+            await message.channel.send(
+                f"✅ **{field_labels.get(field, field)}** を「{update_val or 'なし'}」に修正しました！\n"
+                f"※ Googleカレンダー側の予定は変わりません。\n"
+                f"↩️ 続けて修正・削除するときは、このメッセージに返信してください\n"
+                f"||[schedule_id:{event_id}:{year}:{month}]||"
+            )
+        else:
+            await message.channel.send("❌ 修正に失敗しました。")
+        return
+
+    # ══════════════════════════════════════
     # ② 削除確認待ち
     # ══════════════════════════════════════
     if user_id in pending_delete:
         state = pending_delete.pop(user_id)
+
+        # カレンダー予定の削除
+        if state.get("type") == "calendar":
+            target = state["events_map"].get(text)
+            if not target:
+                await message.channel.send("❌ キャンセルしました。")
+                return
+            cal_id, event_id, title = target
+            if await run_calendar(calendar_manager.delete_event, cal_id, event_id):
+                await message.channel.send(f"🗑️ 予定「{title}」を削除しました！")
+            else:
+                await message.channel.send("❌ 予定の削除に失敗しました。カレンダーの共有設定を確認してください。")
+            return
+
         if text in ["はい", "yes", "YES", "うん", "おk", "ok", "OK"]:
             deleted = delete_record_by_index(state["year"], state["month"], state["index"], user_id)
             receipt_file = deleted.get("receipt_file")
@@ -1759,6 +2301,57 @@ async def on_message(message: discord.Message):
                 )
                 return
 
+            # スケジュールのリプライ処理
+            sched_match = re.search(r'\[schedule_id:([^:]+):(\d+):(\d+)\]', ref_msg.content)
+            if sched_match:
+                event_id = sched_match.group(1)
+                r_year   = int(sched_match.group(2))
+                r_month  = int(sched_match.group(3))
+
+                # 削除
+                if any(w in text for w in ["消して", "削除", "取り消し"]):
+                    deleted = await save_schedule_change(
+                        user_id, schedule_manager.delete_schedule_by_id, r_year, r_month, event_id)
+                    if deleted:
+                        # Googleカレンダーからも削除（登録したときのカレンダーを使う）
+                        note = ""
+                        if deleted.get("google_event_id"):
+                            cal_id = deleted.get("google_calendar_id", "")
+                            if not (calendar_ready(cal_id) and await run_calendar(
+                                    calendar_manager.delete_event, cal_id, deleted["google_event_id"])):
+                                note = "\n⚠️ Googleカレンダー側は削除できませんでした。"
+                        await message.channel.send(f"🗑️ 予定「{deleted['title']}」を削除しました！{note}")
+                    else:
+                        await message.channel.send("❌ 予定が見つかりませんでした。")
+                    return
+
+                # 修正：AIでフィールドを特定
+                field_map = {
+                    "タイトル": "title", "日付": "date", "開始": "start_time",
+                    "終了": "end_time", "場所": "location", "メモ": "memo",
+                    "リマインダー": "reminder_minutes", "カレンダー": "calendar", "繰り返し": "recurrence"
+                }
+                detected_field = None
+                for label, fname in field_map.items():
+                    if label in text:
+                        detected_field = fname
+                        break
+
+                if detected_field:
+                    pending_schedule_edit[user_id] = {
+                        "event_id": event_id, "year": r_year,
+                        "month": r_month, "field": detected_field,
+                    }
+                    label = [k for k, v in field_map.items() if v == detected_field][0]
+                    await message.channel.send(f"✏️ 新しい**{label}**を入力してください：\n（「キャンセル」で中止）")
+                else:
+                    await message.channel.send(
+                        "💬 この予定に対してできる操作：\n"
+                        "　🗑️ 削除 → 「消して」「削除」\n"
+                        "　✏️ 修正 → 「タイトルを〇〇に」「場所を変更」「時間を14時に」など"
+                    )
+                return
+
     # ══════════════════════════════════════
     # ⑦ レシート画像
     # ══════════════════════════════════════
@@ -1932,11 +2525,11 @@ async def on_message(message: discord.Message):
 
             # カテゴリが「その他」の場合は自動でアドバイス
             for r in saved_records:
-                if r["category"] == "その他":
+                if r["category"] in ("その他", "その他経費"):
                     advice = await ask_ai_category_advice(
                         f"{r['name']} ¥{r['amount']}円", r
                     )
-                    await message.channel.send(f"💬 カテゴリが「その他」になりました。\n\n{advice}")
+                    await message.channel.send(f"💬 カテゴリが「{r['category']}」になりました。\n\n{advice}")
         return
 
     # ══════════════════════════════════════
@@ -1960,6 +2553,15 @@ async def on_message(message: discord.Message):
             "**Q1. 事業の種類を教えてください。**\n"
             "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
             "「スキップ」で省略"
+        )
+        return
+
+    if text_stripped in ["予定", "スケジュール", "予定登録", "予定追加"]:
+        pending_schedule[user_id] = {"current_step": "title", "draft": {}}
+        await message.channel.send(
+            "📅 **予定を登録します！**\n\n"
+            "📝 タイトルを入力してください：\n例：仕込み、打ち合わせ、定休日\n\n"
+            "（「キャンセル」でいつでも中止できます）"
         )
         return
 
@@ -2191,6 +2793,119 @@ async def on_message(message: discord.Message):
         await message.channel.send(f"💬 {advice}")
         return
 
+    # 予定追加
+    if action == "calendar_add":
+        parsed = await parse_calendar_intent(text, now)
+        if not parsed:
+            await message.channel.send("❓ 予定の内容が読み取れませんでした。\n例：「来週月曜10時から仕込み お店」")
+            return
+
+        cal_type = parsed.get("calendar", "personal")
+        if cal_type == "shop":
+            cal_id, cal_name = SHOP_CALENDAR_ID, "お店"
+        else:
+            cal_id, cal_name = PERSONAL_CALENDAR_ID, "個人"
+
+        if not calendar_ready(cal_id):
+            await message.channel.send(
+                f"⚠️ {cal_name}カレンダーが未設定です。\n"
+                "「予定」と送ると、Botの中に予定を登録できます。"
+            )
+            return
+
+        date_str  = parsed.get("date") or now.strftime("%Y-%m-%d")
+        start_str = parsed.get("start_time")
+        end_str   = parsed.get("end_time")
+
+        reminder_minutes = parsed.get("reminder_minutes") or REMINDER_MINUTES
+        title       = parsed.get("title") or "予定"
+        description = parsed.get("description") or ""
+
+        try:
+            start_dt = datetime.fromisoformat(f"{date_str}T{start_str or '09:00'}:00")
+            end_dt   = datetime.fromisoformat(f"{date_str}T{end_str}:00") if end_str else None
+            await run_calendar(
+                calendar_manager.add_event,
+                calendar_id=cal_id,
+                title=title,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                description=description,
+                reminder_minutes=reminder_minutes,
+            )
+            time_display = start_dt.strftime('%m/%d %H:%M') if start_str else start_dt.strftime('%m/%d（時間未定）')
+            await message.channel.send(
+                f"✅ 【{cal_name}カレンダー】に予定を追加しました！\n"
+                f"```\n予定：{title}\n日時：{time_display}\nリマインダー：{reminder_minutes}分前\n```"
+            )
+        except Exception as e:
+            logger.error(f"カレンダー追加エラー: {e}")
+            await message.channel.send("❌ カレンダーへの追加に失敗しました。カレンダーの共有設定を確認してください。")
+        return
+
+    # 予定確認・予定削除
+    if action in ("calendar_show", "calendar_delete"):
+        cal_type = intent.get("calendar", "both")
+        targets: list[tuple[str, str]] = []
+        for cid, cname, ctype in [(SHOP_CALENDAR_ID, "お店", "shop"),
+                                  (PERSONAL_CALENDAR_ID, "個人", "personal")]:
+            # 同じカレンダーを2回表示しない
+            if cal_type in ("both", ctype) and calendar_ready(cid) and cid not in [t[0] for t in targets]:
+                targets.append((cid, cname))
+
+        if not targets and action == "calendar_show":
+            # カレンダー未設定なら、Botに登録した予定を見せる
+            today = now.strftime("%Y-%m-%d")
+            until = now + timedelta(days=int(intent.get("days") or 7))
+            items, y, m = [], now.year, now.month
+            while (y, m) <= (until.year, until.month):
+                items += schedule_manager.load_schedules(schedule_dir(user_id), y, m)
+                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+            items = [s for s in items if today <= s.get("date", "") <= until.strftime("%Y-%m-%d")]
+            items.sort(key=lambda s: (s["date"], s.get("start_time") or ""))
+            lines = ["📅 **Botに登録した予定**\n"]
+            lines += [schedule_manager.format_schedule_line(s) for s in items[:30]] or ["予定はありません。"]
+            if len(items) > 30:
+                lines.append(f"…他 {len(items) - 30} 件")
+            await message.channel.send("\n".join(lines)[:1900])
+            return
+        if not targets:
+            await message.channel.send(
+                "⚠️ Googleカレンダーが未設定です。\n"
+                "Botに登録した予定は、登録メッセージに返信して「消して」と送ると削除できます。"
+            )
+            return
+
+        days       = int(intent.get("days") or 7) if action == "calendar_show" else 30
+        lines      = ["🗑️ どの予定を削除しますか？\n"]
+        events_map = {}
+        for cid, cname in targets:
+            try:
+                events = await run_calendar(calendar_manager.get_events, cid, days)
+            except Exception as e:
+                logger.error(f"カレンダー取得エラー: {e}")
+                await message.channel.send(
+                    f"❌ {cname}カレンダーを取得できませんでした。カレンダーの共有設定を確認してください。")
+                continue
+            if action == "calendar_show":
+                await message.channel.send(
+                    calendar_manager.format_events_list(events, f"{cname}カレンダー", days)[:1900])
+                continue
+            for ev in events[:5]:
+                idx = str(len(events_map) + 1)
+                events_map[idx] = (cid, ev["id"], ev["title"])
+                lines.append(f"{idx}. [{cname}] {calendar_manager.format_event(ev)}")
+
+        if action == "calendar_show":
+            return
+        if not events_map:
+            await message.channel.send("📭 削除できる予定が見つかりませんでした。")
+            return
+        lines.append("\n削除する番号を送ってください。（キャンセルは「キャンセル」）")
+        pending_delete[user_id] = {"type": "calendar", "events_map": events_map}
+        await message.channel.send("\n".join(lines))
+        return
+
     # ヘルプ
     if action == "help":
         await message.channel.send(
@@ -2207,7 +2922,10 @@ async def on_message(message: discord.Message):
             "🔄 **定期費用** → 「毎月1日に家賃8万円」\n"
             "💰 **予算設定** → 「食費の予算3万円」\n"
             "🔍 **検索** → 「セブンの記録」「5000円以上の支出」\n"
-            "📊 **経理モード** → 「経理モード」で税務・経理AIに切り替え"
+            "📊 **経理モード** → 「経理モード」で税務・経理AIに切り替え\n"
+            "📅 **予定登録** → 「予定」と送ってステップ入力\n"
+            "📅 **予定確認** → 「今週の予定見せて」\n"
+            "✏️ **予定の修正・削除** → 登録メッセージに返信して「場所を変更」「消して」"
         )
         return
 
