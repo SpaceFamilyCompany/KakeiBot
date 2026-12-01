@@ -42,8 +42,9 @@ categories:
 # 通常は変更不要です。
 ai:
   model: claude-haiku-4-5-20251001
+  # ふだんの言葉の依頼を受け付け、使う機能を選ぶモデル
+  reception_model: claude-haiku-5-5
   receipt_max_tokens: 600
-  intent_max_tokens: 400
   category_advice_max_tokens: 200
 
 # ── ボイスメッセージ ────────────────────────────────────────
