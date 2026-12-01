@@ -21,7 +21,7 @@ GOOGLE_SA_JSON         = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
 GOOGLE_DRIVE_FOLDER_ID = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "")
 MEMO_PAGE_ID           = os.getenv("MEMO_PAGE_ID", "")
 MEMO_CHANNEL_NAME      = os.getenv("MEMO_CHANNEL_NAME", "今日のメモ")
-KAKEIBO_CHANNEL_ID     = int(os.getenv("KAKEIBO_CHANNEL_ID", "0")) or None
+KAKEIBO_CHANNEL_ID     = int(os.getenv("KAKEIBO_CHANNEL_ID") or "0") or None
 MEMO_TRIGGERS          = ["メモ", "アイデア", "📝", "💡", "日記", "日誌", "memo", "idea", "note"]
 MAX_IMAGE_BYTES        = 5 * 1024 * 1024  # 5MB
 

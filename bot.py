@@ -49,7 +49,7 @@ DISCORD_TOKEN      = os.getenv("DISCORD_TOKEN")
 ANTHROPIC_KEY      = os.getenv("ANTHROPIC_API_KEY")
 KAKEIBO_DIR        = Path(os.getenv("KAKEIBO_DIR", "data"))
 OUTPUT_DIR         = Path(os.getenv("OUTPUT_DIR", "output"))
-KAKEIBO_CHANNEL_ID = int(os.getenv("KAKEIBO_CHANNEL_ID", "0")) or None
+KAKEIBO_CHANNEL_ID = int(os.getenv("KAKEIBO_CHANNEL_ID") or "0") or None
 
 KAKEIBO_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
