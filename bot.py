@@ -28,6 +28,7 @@ import yaml
 load_dotenv()
 
 import calendar_manager
+import ical_source
 import schedule_manager
 
 try:
@@ -2807,7 +2808,8 @@ async def on_message(message: discord.Message):
 
         if not calendar_ready(cal_id):
             await message.channel.send(
-                f"⚠️ {cal_name}カレンダーが未設定です。\n"
+                (f"⚠️ {cal_name}カレンダーが未設定です。\n" if not ical_source.is_configured()
+                 else "⚠️ カレンダーは読み取り専用なので、Botからは追加できません。\n") +
                 "「予定」と送ると、Botの中に予定を登録できます。"
             )
             return
@@ -2862,6 +2864,18 @@ async def on_message(message: discord.Message):
                 y, m = (y + 1, 1) if m == 12 else (y, m + 1)
             items = [s for s in items if today <= s.get("date", "") <= until.strftime("%Y-%m-%d")]
             items.sort(key=lambda s: (s["date"], s.get("start_time") or ""))
+            if ical_source.is_configured():
+                try:
+                    events = await asyncio.to_thread(ical_source.fetch, now.date(), until.date())
+                except ical_source.IcalError as e:
+                    logger.warning(f"カレンダー取得に失敗: {e}")
+                    await message.channel.send(f"⚠️ {e}")
+                else:
+                    cal = ["🗓️ **カレンダーの予定**\n"]
+                    cal += [ical_source.format_line(e) for e in events[:30]] or ["予定はありません。"]
+                    if len(events) > 30:
+                        cal.append(f"…他 {len(events) - 30} 件")
+                    await message.channel.send("\n".join(cal)[:1900])
             lines = ["📅 **Botに登録した予定**\n"]
             lines += [schedule_manager.format_schedule_line(s) for s in items[:30]] or ["予定はありません。"]
             if len(items) > 30:
@@ -2870,7 +2884,8 @@ async def on_message(message: discord.Message):
             return
         if not targets:
             await message.channel.send(
-                "⚠️ Googleカレンダーが未設定です。\n"
+                ("⚠️ Googleカレンダーが未設定です。\n" if not ical_source.is_configured()
+                 else "⚠️ カレンダーは読み取り専用なので、Botからは削除できません。\n") +
                 "Botに登録した予定は、登録メッセージに返信して「消して」と送ると削除できます。"
             )
             return

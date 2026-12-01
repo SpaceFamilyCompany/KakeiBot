@@ -138,7 +138,8 @@ def parse(text: str) -> Config:
 
     cal = raw.get("calendar") or {}
     ids = [str(i) for i in (cal.get("ids") or [])]
-    if not ids:
+    # iCal の非公開URLで読むときは、カレンダーIDは要らない
+    if not ids and not os.getenv("CALENDAR_ICAL_URL", "").strip():
         raise ConfigError("calendar.ids にカレンダーIDを1つ以上書いてください")
 
     return Config(

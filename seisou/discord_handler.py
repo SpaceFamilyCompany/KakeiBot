@@ -22,6 +22,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import discord
 
+from ical_source import IcalError
+
 from . import config as cfgmod
 from . import ledger, render
 from .calendar_source import fetch_month
@@ -87,6 +89,10 @@ async def handle(message: discord.Message) -> bool:
     async with message.channel.typing():
         try:
             events = await asyncio.to_thread(fetch_month, cfg.calendar_ids, year, month)
+        except IcalError as e:
+            logger.warning(f"清掃: カレンダー取得に失敗: {e}")
+            await message.channel.send(f"⚠️ {e}")
+            return True
         except Exception as e:
             logger.exception("清掃: カレンダー取得に失敗")
             await message.channel.send(
