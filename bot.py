@@ -1084,9 +1084,10 @@ async def ask_ai_intent(text: str, now: datetime, last_ctx: dict | None) -> dict
   → {{"intent":"category_advice","description":"相談内容をそのまま"}}
 
 "calendar_add" … 予定を追加したい（カレンダーに入れて、登録して、スケジュールに追加）
+  ※「入れて」「登録して」「追加して」など、追加を頼む言葉があるときだけ選ぶ
   → {{"intent":"calendar_add"}}
 
-"calendar_show" … 予定を確認したい（スケジュール見せて、今週の予定は、カレンダー確認）
+"calendar_show" … 予定を確認したい（スケジュール見せて、今週の予定は、次の清掃、カレンダー確認）
   calendar: shop=お店、personal=個人、both=両方
   → {{"intent":"calendar_show","calendar":"both","days":7}}
 
@@ -1383,6 +1384,19 @@ def record_confirm_msg(record: dict) -> str:
 # スケジュール・Googleカレンダー
 # ────────────────────────────────────────────
 
+# 予定を見たいときの短い言い方（AIが「追加」と間違えやすいので、先に判定する）
+_SHOW_DAYS = {"次": 30, "今日": 1, "明日": 2, "今週": 7, "来週": 14, "今月": 31, "来月": 62}
+_SHOW_RE = re.compile(
+    r"(次|今日|明日|今週|来週|今月|来月)の(予定|清掃|掃除|スケジュール)"
+    r"(は|を|は?いつ|を?(見せて|教えて|確認))?[？?。!！]*")
+
+
+def schedule_show_intent(text: str) -> dict | None:
+    """「次の清掃」「明日の予定は？」などなら、予定を表示する intent を返す。"""
+    m = _SHOW_RE.fullmatch(text.strip())
+    return {"intent": "calendar_show", "calendar": "both", "days": _SHOW_DAYS[m.group(1)]} if m else None
+
+
 _calendar_lock = asyncio.Lock()
 
 
@@ -1512,8 +1526,11 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
     elif step_key == "calendar":
         if "お店" in text or "店" in text or "shop" in text.lower():
             draft["calendar"] = "shop"
-        else:
+        elif "個人" in text or "personal" in text.lower():
             draft["calendar"] = "personal"
+        else:
+            await message.channel.send("❓ 「**お店**」か「**個人**」で答えてください。\n（「キャンセル」で中止）")
+            return
         state["draft"] = draft
         state["current_step"] = "date"
         cal_name = "お店" if draft["calendar"] == "shop" else "個人"
@@ -2061,6 +2078,12 @@ async def on_message(message: discord.Message):
     # ══════════════════════════════════════
     # 予定の入力中・修正中（画像はレシートとして処理する）
     # ══════════════════════════════════════
+    # タイトルを聞いているときに「次の予定」などと送られたら、登録をやめて予定を見せる
+    if (user_id in pending_schedule and schedule_show_intent(text)
+            and pending_schedule[user_id].get("current_step") == "title"):
+        pending_schedule.pop(user_id)
+        await message.channel.send("📅 予定の登録をやめて、予定を表示します。")
+
     if user_id in pending_schedule and text and not message.attachments:
         await handle_schedule_step(message, pending_schedule[user_id], text, now)
         return
@@ -2677,7 +2700,7 @@ async def on_message(message: discord.Message):
             return
 
     last_ctx = last_record_context.get(user_id)
-    intent   = await ask_ai_intent(text, now, last_ctx)
+    intent   = schedule_show_intent(text) or await ask_ai_intent(text, now, last_ctx)
     action   = intent.get("intent", "unknown")
     logger.info(f"🤖 intent={action} user={user_id} text={text[:40]}")
 
