@@ -76,3 +76,16 @@ def test_system_prompt_has_hints_and_inference_rules():
     text = reception.build_system(datetime(2026, 12, 2), ["その他経費"], None, ["CASA01", "Reef Stay"])
     assert "CASA01、Reef Stay" in text and "推測" in text and "calendar_count" in text
     assert "なし" in reception.build_system(datetime(2026, 12, 2), ["その他経費"], None).splitlines()[-1]
+
+
+def test_inference_rules_and_combined_statement_request():
+    text = reception.build_system(datetime(2026, 12, 2), ["その他経費"], None, ["明華", "睦月"])
+    assert "銘菓" in text and "search を選ばず" in text and "target に物件名をすべて" in text
+    from datetime import date
+    from seisou import config, ledger
+    cfg = config.parse("properties:\n" + "".join(f"  - {{name: {n}, price: 1, wage: 1}}\n" for n in ("明華", "睦月", "椿"))
+                       + "calendar: {ids: [x]}\n")
+    req = ledger.parse_request(reception.cleaning_request(
+        {"year": 2026, "month": 11, "target": "明華と睦月", "document": "明細"}), cfg, date(2026, 12, 2))
+    assert req.unknown == "" and len(req.targets) == 1
+    assert [p.name for p in req.targets[0][0]] == ["明華", "睦月"] and (req.year, req.month) == (2026, 11)
