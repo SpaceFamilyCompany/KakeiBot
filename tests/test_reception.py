@@ -89,3 +89,16 @@ def test_inference_rules_and_combined_statement_request():
         {"year": 2026, "month": 11, "target": "明華と睦月", "document": "明細"}), cfg, date(2026, 12, 2))
     assert req.unknown == "" and len(req.targets) == 1
     assert [p.name for p in req.targets[0][0]] == ["明華", "睦月"] and (req.year, req.month) == (2026, 11)
+
+
+def test_cleaning_request_for_period_summary():
+    base = {"year": 2026, "month": 1, "month_to": 10, "target": "", "document": "集計"}
+    assert reception.cleaning_request(base) == "2026年1〜10月の集計"
+    assert reception.cleaning_request({**base, "target": "物件A"}) == "2026年1〜10月の物件Aの集計"
+
+
+def test_cleaning_tool_has_summary_and_month_to():
+    tool = next(t for t in reception.TOOLS if t["name"] == "cleaning")
+    props = tool["input_schema"]["properties"]
+    assert "集計" in props["document"]["enum"] and "month_to" in props
+    assert "month_to" in tool["input_schema"]["required"]

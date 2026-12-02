@@ -59,6 +59,106 @@ def _channel_ok(message: discord.Message) -> bool:
     return not ids or message.channel.id in ids
 
 
+def _fetch_range(cfg, year: int, m1: int, m2: int) -> list[dict]:
+    """期間の予定をまとめて取る（同期関数）。iCal なら1回、そうでなければ月ごと。"""
+    import calendar
+
+    if ical_configured():
+        import ical_source
+
+        last = calendar.monthrange(year, m2)[1]
+        found = ical_source.fetch(date(year, m1, 1), date(year, m2, last))
+        return [{k: e[k] for k in ("day", "title", "description")} for e in found]
+    out = []
+    for m in range(m1, m2 + 1):
+        out += fetch_month(cfg.calendar_ids, year, m)
+    return out
+
+
+async def summarize(message: discord.Message, intent: dict) -> bool:
+    """期間の清掃の回数と売上を、物件別・月別に集計して文で返す（読むだけ）。"""
+    if not _channel_ok(message):
+        return False
+    try:
+        cfg = cfgmod.load()
+    except cfgmod.ConfigError as e:
+        await message.channel.send(f"⚠️ {e}")
+        return True
+    today = datetime.now(JST).date()
+    year, m1, m2 = intent["year"], intent["month"], intent["month_to"]
+    if not 2000 <= year <= 2100 or not 1 <= m1 <= m2 <= 12:
+        await message.channel.send("❓ 期間を読み取れませんでした。例：「今年の売り上げ」「1月から10月までの売上」")
+        return True
+
+    target = intent["target"].strip()
+    if target:
+        req = ledger.parse_request(f"{year}年{m1}月の{target}の明細", cfg, today)
+        if req is None or req.unknown or not req.targets:
+            await message.channel.send(
+                f"⚠️ 「{req.unknown if req and req.unknown else target}」が分かりませんでした。\n"
+                "登録済み: " + "、".join([p.name for p in cfg.properties] + list(cfg.groups)))
+            return True
+        wanted = [p for ps, _ in req.targets for p in ps]
+        label = req.targets[0][1] if len(req.targets) == 1 else "・".join(l for _, l in req.targets)
+    else:
+        wanted, label = list(cfg.properties), "全物件"
+
+    async with message.channel.typing():
+        try:
+            events = await asyncio.to_thread(_fetch_range, cfg, year, m1, m2)
+        except IcalError as e:
+            logger.warning(f"清掃集計: カレンダー取得に失敗: {e}")
+            await message.channel.send(f"⚠️ {e}")
+            return True
+        except Exception as e:
+            logger.exception("清掃集計: カレンダー取得に失敗")
+            await message.channel.send(f"⚠️ カレンダーを読めませんでした（{type(e).__name__}）。")
+            return True
+
+    per_month, per_prop, unchecked, total_jobs = {}, {}, 0, 0
+    for m in range(m1, m2 + 1):
+        mj = ledger.build_jobs(events, year, m, cfg)
+        unchecked += len([s for s in mj.skipped if s.reason != "除外キーワード"])
+        for j in mj.jobs:
+            if j.prop not in wanted:
+                continue
+            total_jobs += 1
+            n, amt = per_month.get(m, (0, 0))
+            per_month[m] = (n + 1, amt + j.price)
+            n, amt = per_prop.get(j.prop.name, (0, 0))
+            per_prop[j.prop.name] = (n + 1, amt + j.price)
+
+    period = f"{year}年{m1}月" if m1 == m2 else f"{year}年{m1}〜{m2}月"
+    if not total_jobs:
+        lines = [f"{period}（{label}）は、対象の清掃の記録がありません。", "【考えられる原因】"]
+        if not events:
+            lines += await asyncio.to_thread(explain_empty, year, m2, today)
+        else:
+            lines.append(f"・期間内に予定は{len(events)}件ありますが、{label}の物件名に一致する予定がありません。")
+        await message.channel.send("\n".join(lines)[:1900])
+        return True
+
+    amount = sum(a for _, a in per_prop.values())
+    base, tax, total = ledger.calc_tax(amount, cfg.tax_mode, cfg.tax_rate)
+    lines = [f"📊 **{period}の清掃**（{label}）", f"回数：**{total_jobs}回**"]
+    if cfg.tax_mode == "exclusive":
+        lines.append(f"売上：**{ledger.yen(total)}**（税込。税抜 {ledger.yen(base)}）")
+    elif cfg.tax_mode == "inclusive":
+        lines.append(f"売上：**{ledger.yen(total)}**（税込。うち消費税 {ledger.yen(tax)}）")
+    else:
+        lines.append(f"売上：**{ledger.yen(total)}**")
+    lines.append("月別：" + " / ".join(f"{m}月 {n}回 {ledger.yen(a)}" for m, (n, a) in per_month.items()))
+    lines.append("物件別：" + " / ".join(f"{k} {n}回 {ledger.yen(a)}" for k, (n, a) in per_prop.items()))
+    zero = [p.name for p in wanted if p.price == 0 and p.name in per_prop]
+    if zero:
+        lines.append("⚠️ 単価が未入力の物件は、金額が0円で数えています：" + "、".join(zero))
+    if unchecked:
+        lines.append(f"⚠️ 物件名に一致せず数えなかった予定が{unchecked}件あります。")
+    lines.append("※ ランドリー代・備品購入代は含みません。同じ予定は1回と数えます。")
+    await message.channel.send("\n".join(lines)[:1900])
+    return True
+
+
 async def handle(message: discord.Message) -> bool:
     """清掃コマンドなら処理して True。それ以外は False を返して家計簿の処理に回す。"""
     text = (message.content or "").strip()
