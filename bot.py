@@ -1844,6 +1844,19 @@ class InvalidAction(Exception):
     """AIが読み取った内容に問題がある（利用者にそのまま見せる）"""
 
 
+def clamp_days(value, default: int = 7) -> int:
+    """AIが返した日数を、1〜366日に収める（極端な値で止まらないように）。"""
+    try:
+        days = int(value or default)
+    except (TypeError, ValueError):
+        days = default
+    return max(1, min(days, 366))
+
+
+def valid_year_month(year, month) -> bool:
+    return isinstance(year, int) and isinstance(month, int) and 2000 <= year <= 2100 and 1 <= month <= 12
+
+
 def _check_amount(value) -> None:
     if not 0 < value <= 100_000_000:
         raise InvalidAction("金額を読み取れませんでした。金額を数字で送ってください。")
@@ -1866,6 +1879,8 @@ def prepare_action(intent: dict, now: datetime, record: dict | None) -> str:
     if action == "expense":
         if not intent["items"]:
             raise InvalidAction("支出の内容を読み取れませんでした。")
+        if len(intent["items"]) > 20:
+            raise InvalidAction("一度に記録できるのは20件までです。分けて送ってください。")
         lines = []
         for item in intent["items"]:
             _check_amount(item["amount"])
@@ -1883,9 +1898,13 @@ def prepare_action(intent: dict, now: datetime, record: dict | None) -> str:
             raise InvalidAction("直す記録がありません。直したい記録のメッセージに返信してください。")
         lines = []
         for e in intent["edits"]:
-            _, value, error = validate_edit(e["field"], e["value"], now)
+            new, value, error = validate_edit(e["field"], e["value"], now)
             if error:
                 raise InvalidAction(error.removeprefix("❌ "))
+            if e["field"] == "amount":
+                _check_amount(new)
+            elif e["field"] == "date":
+                _check_date(new)
             lines.append(f"✏️ {FIELD_LABELS[e['field']]}：{record.get(e['field'], '')} → {value}")
         if not lines:
             raise InvalidAction("直す内容を読み取れませんでした。")
@@ -2065,6 +2084,10 @@ async def handle_voice(message: discord.Message) -> bool:
     if not CONFIG["voice"]["enabled"] or not is_allowed_channel(message.channel.id):
         return False
     key = (message.author.id, message.channel.id)
+
+    # 音声のやり取りが始まる、または続くときは、古い受付の確認待ちを外す（あとの「はい」で動かないように）
+    if voice_input.find_voice(message) or key in pending_voice:
+        pending_action.pop(key, None)
 
     voice = voice_input.find_voice(message)
     if voice:
@@ -2949,6 +2972,9 @@ async def on_message(message: discord.Message):
     # 収支表示
     if action == "show":
         t_year, t_month = intent.get("year", now.year), intent.get("month", now.month)
+        if not valid_year_month(t_year, t_month):
+            await message.channel.send("❓ 年月を読み取れませんでした。例：「10月の収支見せて」")
+            return
         records = load_records(t_year, t_month, user_id)
         if not records:
             await message.channel.send(f"📭 {t_year}年{t_month}月の記録はまだありません。")
@@ -2961,6 +2987,9 @@ async def on_message(message: discord.Message):
         cat     = intent.get("category", "")
         t_year  = intent.get("year",  now.year)
         t_month = intent.get("month", now.month)
+        if not valid_year_month(t_year, t_month):
+            await message.channel.send("❓ 年月を読み取れませんでした。例：「10月の収支見せて」")
+            return
         records = load_records(t_year, t_month, user_id)
         items   = [r for r in records if r.get("category") == cat and r.get("type") == "支出"]
         total   = sum(r["amount"] for r in items)
@@ -3004,6 +3033,9 @@ async def on_message(message: discord.Message):
     # 年間集計
     if action == "summary":
         s_year = intent.get("year", now.year)
+        if not valid_year_month(s_year, 1):
+            await message.channel.send("❓ 年を読み取れませんでした。例：「今年のまとめ」")
+            return
         await message.channel.send(f"📊 {s_year}年の確定申告用ファイルを作成中...")
         path = create_annual_summary(s_year, user_id)
         await message.channel.send(
@@ -3032,7 +3064,7 @@ async def on_message(message: discord.Message):
         if not targets and action == "calendar_show":
             # カレンダー未設定なら、Botに登録した予定を見せる
             today = now.strftime("%Y-%m-%d")
-            until = now + timedelta(days=int(intent.get("days") or 7))
+            until = now + timedelta(days=clamp_days(intent.get("days")))
             items, y, m = [], now.year, now.month
             while (y, m) <= (until.year, until.month):
                 items += schedule_manager.load_schedules(schedule_dir(user_id), y, m)
@@ -3065,7 +3097,7 @@ async def on_message(message: discord.Message):
             )
             return
 
-        days       = int(intent.get("days") or 7) if action == "calendar_show" else 30
+        days       = clamp_days(intent.get("days")) if action == "calendar_show" else 30
         lines      = ["🗑️ どの予定を削除しますか？\n"]
         events_map = {}
         for cid, cname in targets:

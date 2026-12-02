@@ -102,6 +102,10 @@ async def handle(message: discord.Message) -> bool:
                 "共有されているかを確認してください。")
             return True
         mj = ledger.build_jobs(events, year, month, cfg)
+        if not mj.jobs:
+            note = f"（カレンダーの予定は{len(events)}件ありましたが、物件名が一致する予定はありませんでした。）" if events else ""
+            await message.channel.send(f"{year}年{month}月は、対象の作業の記録がありません。{note}")
+            return True
 
         docs = _build(req, mj, cfg, today)
         if not docs:
