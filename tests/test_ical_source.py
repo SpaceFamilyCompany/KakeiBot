@@ -183,3 +183,35 @@ def test_repeated_keywords_are_counted_once():
               {"day": d(2026, 8, 2), "title": "02", "time": "", "description": "", "uid": "2"}]
     r = ical_source.count_by_keywords(events, ["01", "02", "01", " 01 "])
     assert r["per_keyword"] == {"01": 1, "02": 1} and r["total"] == 2
+
+
+def _explain(monkeypatch, events=None, error=None, url=True):
+    from datetime import date as d
+    if url:
+        monkeypatch.setenv("CALENDAR_ICAL_URL", SECRET)
+    else:
+        monkeypatch.delenv("CALENDAR_ICAL_URL", raising=False)
+
+    def fetch(a, b):
+        if error:
+            raise error
+        return events or []
+    monkeypatch.setattr(ical_source, "fetch", fetch)
+    return ical_source.explain_empty(2026, 11, d(2026, 12, 2))
+
+
+def test_explain_empty_unconfigured_error_and_empty_calendar(monkeypatch):
+    assert "未設定" in "".join(_explain(monkeypatch, url=False))
+    text = "".join(_explain(monkeypatch, error=ical_source.IcalError("1番目のカレンダーを読めませんでした（エラー 404）。")))
+    assert "404" in text and "SECRET" not in text
+    assert "1件もありません" in "".join(_explain(monkeypatch, events=[]))
+
+
+def test_explain_empty_names_the_last_event_and_next_step(monkeypatch):
+    from datetime import date as d
+    ev = lambda day: {"day": day, "title": "山田さん宅", "time": "", "description": "", "uid": str(day)}
+    before = "".join(_explain(monkeypatch, events=[ev(d(2026, 10, 29)), ev(d(2026, 5, 1))]))
+    assert "2026年10月29日" in before and "2026年11月の予定は、このカレンダーにまだありません" in before and "カンマで区切って" in before
+    assert "反映には、時間がかかる" in before and "山田" not in before
+    other = "".join(_explain(monkeypatch, events=[ev(d(2026, 10, 29)), ev(d(2026, 12, 20))]))
+    assert "ほかの月にはありますが" in other
