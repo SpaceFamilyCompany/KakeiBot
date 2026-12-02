@@ -1,0 +1,475 @@
+<title>[002] 家系Bot｜進捗報告</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@700;900&family=M+PLUS+1:wght@400;500;700&family=M+PLUS+1+Code:wght@400;500&display=swap">
+
+<!--
+  ============================================================
+  号機 進捗報告書テンプレート（SpaceFamilyCompany）
+  ------------------------------------------------------------
+  新しい報告書を作るときは、下の<script id="report">
+{
+  "gadget": {
+    "num": "002",
+    "name": "家系Bot",
+    "reading": "KakeiBot",
+    "version": "claude/reply-buttons-gcal-write",
+    "repo": "SpaceFamilyCompany/KakeiBot"
+  },
+  "report": {
+    "kind": "進捗報告",
+    "date": "2026-12-03 07:50",
+    "to": "所長",
+    "by": "クロコ"
+  },
+  "verdict": {
+    "state": "warn",
+    "headline": "返信ボタン、Googleカレンダーへの書き込み、会社情報の入力欄を足して、本番で動かした。",
+    "body": "所長の操作で、返信ボタンからの予定登録がGoogleカレンダーに入ることを、ログとカレンダーで確かめた。PRとマージは、まだ。会社情報の入力欄は、Discordでの表示を確かめていない。"
+  },
+  "status": [
+    {
+      "k": "本番Bot",
+      "v": "2026-12-03 07:43に再起動し、起動した",
+      "state": "ok"
+    },
+    {
+      "k": "Googleカレンダー",
+      "v": "読み書きできる",
+      "state": "ok"
+    },
+    {
+      "k": "テスト",
+      "v": "78件が通った",
+      "state": "ok"
+    },
+    {
+      "k": "PRと`main`へのマージ",
+      "v": "まだ",
+      "state": "wait"
+    }
+  ],
+  "milestones": [
+    {
+      "title": "作る",
+      "state": "done"
+    },
+    {
+      "title": "本番で動かす",
+      "state": "done"
+    },
+    {
+      "title": "マージする",
+      "state": "todo"
+    }
+  ],
+  "blocks": [
+    {
+      "type": "checklist",
+      "title": "やったこと",
+      "items": [
+        {
+          "title": "返信にボタンを付けた",
+          "note": "話しかけた本人だけが押せる。古い返信のボタンは使えない。"
+        },
+        {
+          "title": "Googleログインで、予定を書き込めるようにした",
+          "note": "保存先はメインカレンダー。時間のない予定は終日になる。"
+        },
+        {
+          "title": "日付と名前だけの文は、聞き返さずに確認画面を出すようにした"
+        },
+        {
+          "title": "同じ日に同じ名前の予定があるとき、確認画面で知らせるようにした"
+        },
+        {
+          "title": "会社情報と請求先を、Discordから入力できるようにした",
+          "note": "入力した値は、チャットとログに出さない。"
+        }
+      ]
+    },
+    {
+      "type": "issues",
+      "title": "残っている課題",
+      "items": [
+        {
+          "state": "warn",
+          "title": "ログインの期限",
+          "body": "OAuthのアプリが未公開なので、2026-12-10ごろにログインが切れる見込み。"
+        },
+        {
+          "state": "warn",
+          "title": "テストで重複した予定",
+          "body": "12月5日の同じ予定が、Googleカレンダーに3件ある。消すかどうかは、所長の返事を待っている。"
+        },
+        {
+          "state": "warn",
+          "title": "単価が未入力の物件",
+          "body": "2件の物件は単価が未入力で、集計の金額が0円になる。"
+        },
+        {
+          "state": "wait",
+          "title": "表示板の予定の出し方",
+          "body": "船内表示板（028）の`main`と衝突している。どの予定を出すかを、所長が決める必要がある。"
+        }
+      ]
+    }
+  ]
+}
+</script>
+
+<style>
+/* ui:tokens:start（正本: public/assets/internal-ui.css。直接直さない。tools/sync_ui.pyで反映） */
+:root{
+  /* 色（ライト） */
+  --ink:#232046; --ink-deep:#1C1A33; --text:#3D3A57; --muted:#5A5775; --faint:#7C7998;
+  --paper:#F7F5FB; --surface:#FFFFFF; --lilac:#EAE6F5;
+  --line:#D9D5E8; --line-strong:#C9C4E0;
+  --cyan:#A9DDE2; --pink:#F0A9B9; --link:#4A3F8F;
+  --ok:#2E6B4F;   --ok-soft:#E1EFE7;
+  --warn:#86570F; --warn-soft:#F5EAD2;
+  --crit:#9B2C3A; --crit-soft:#F8E2E6;
+  --wait:#5A5775; --wait-soft:#ECEAF3;
+  /* 書体 */
+  --serif:'Noto Serif JP','Hiragino Mincho ProN','Yu Mincho',serif;
+  --sans:'M PLUS 1','Hiragino Sans','Yu Gothic UI','Meiryo',sans-serif;
+  --mono:'M PLUS 1 Code',ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+  /* 寸法（4px基準）。新しい画面はこれを使う */
+  --space-1:4px; --space-2:8px; --space-3:12px; --space-4:16px; --space-5:24px; --space-6:32px;
+  --radius-sm:8px; --radius-md:12px; --radius-lg:16px; --radius-pill:999px;
+  --tap-min:44px; --content-w:44rem;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --ink:#ECEAF8; --ink-deep:#F4F2FB; --text:#D6D2EC; --muted:#A9A5C8; --faint:#8A86AB;
+    --paper:#16142A; --surface:#1F1C38; --lilac:#29254A;
+    --line:#34305A; --line-strong:#4A4577;
+    --link:#C9C2F2;
+    --ok:#86CFA8;   --ok-soft:#17291F;
+    --warn:#E3B75E; --warn-soft:#2D2413;
+    --crit:#F09AAB; --crit-soft:#351820;
+    --wait:#A9A5C8; --wait-soft:#25223F;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --ink:#ECEAF8; --ink-deep:#F4F2FB; --text:#D6D2EC; --muted:#A9A5C8; --faint:#8A86AB;
+  --paper:#16142A; --surface:#1F1C38; --lilac:#29254A;
+  --line:#34305A; --line-strong:#4A4577;
+  --link:#C9C2F2;
+  --ok:#86CFA8;   --ok-soft:#17291F;
+  --warn:#E3B75E; --warn-soft:#2D2413;
+  --crit:#F09AAB; --crit-soft:#351820;
+  --wait:#A9A5C8; --wait-soft:#25223F;
+  color-scheme:dark;
+}
+/* ui:tokens:end */
+
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.75;-webkit-font-smoothing:antialiased}
+.sheet{max-width:44rem;margin:0 auto;padding-inline:16px;padding-block:28px 56px;display:flex;flex-direction:column;gap:26px}
+p{margin:0}
+b{color:var(--ink-deep);font-weight:700}
+code{font-family:var(--mono);font-size:.84em;background:var(--lilac);color:var(--ink-deep);padding:.08em .38em;border-radius:4px;word-break:break-all}
+a{color:var(--link);overflow-wrap:anywhere}
+code a,.status .v a{color:inherit;text-decoration:underline}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+:focus-visible{outline:3px solid var(--pink);outline-offset:2px}
+
+/* 見本の印 */
+.sample{align-self:flex-start;font-size:12px;color:var(--muted);background:var(--lilac);border:1px dashed var(--line-strong);border-radius:999px;padding:3px 12px}
+
+/* ヘッダー */
+header{display:flex;flex-direction:column;gap:8px;padding-bottom:18px;border-bottom:1px solid var(--line-strong)}
+.eyebrow{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:12px;letter-spacing:.06em;color:var(--muted);flex-wrap:wrap}
+.eyebrow svg{flex:none}
+.eyebrow .kind{background:var(--ink);color:var(--paper);padding:1px 9px;border-radius:999px;font-family:var(--sans);font-weight:700;font-size:11px;letter-spacing:.08em}
+h1{margin:0;font-family:var(--serif);font-weight:900;font-size:clamp(24px,6vw,32px);line-height:1.4;color:var(--ink);text-wrap:balance}
+h1 .reading{display:block;font-family:var(--mono);font-weight:400;font-size:12px;color:var(--faint);letter-spacing:.08em;margin-top:2px}
+.meta{font-family:var(--mono);font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums}
+
+/* 結論 */
+.verdict{border-left:4px solid var(--st);background:var(--st-soft);padding:14px 18px;border-radius:0 12px 12px 0;display:flex;flex-direction:column;gap:4px}
+.verdict .h{font-family:var(--serif);font-weight:700;font-size:17px;line-height:1.55;color:var(--st)}
+.verdict p{font-size:14px}
+
+/* 状態を色と形で持たせる */
+.s-ok{--st:var(--ok);--st-soft:var(--ok-soft)}
+.s-warn{--st:var(--warn);--st-soft:var(--warn-soft)}
+.s-crit{--st:var(--crit);--st-soft:var(--crit-soft)}
+.s-wait{--st:var(--wait);--st-soft:var(--wait-soft)}
+
+/* ステータス帯 */
+.status{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:12px;background:var(--surface);overflow:hidden}
+.status div{flex:1 1 7rem;padding:9px 12px 10px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 -1px -1px 0;display:flex;flex-direction:column;gap:1px}
+.status .k{font-size:11px;letter-spacing:.06em;color:var(--faint)}
+.status .v{font-weight:700;font-size:15px;color:var(--st,var(--ink-deep));font-variant-numeric:tabular-nums}
+
+/* 進捗 */
+.progress{display:flex;flex-direction:column;gap:10px}
+.meter{display:flex;align-items:center;gap:12px;font-family:var(--mono);font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.bar{flex:1;display:grid;grid-template-columns:repeat(var(--n),1fr);gap:3px}
+.bar i{height:10px;border-radius:2px;background:var(--line)}
+.bar i.done{background:var(--cyan)}
+.bar i.now{background:var(--pink)}
+.ms{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.ms li{display:flex;align-items:center;gap:10px;padding:7px 2px;border-bottom:1px solid var(--line);font-size:14px}
+.ms li:last-child{border-bottom:none}
+.ms .t{flex:1;min-width:0}
+.ms li.done .t{color:var(--muted)}
+.ms li.now .t{font-weight:700;color:var(--ink-deep)}
+
+.pill{display:inline-block;flex:none;font-size:11px;font-weight:700;letter-spacing:.04em;padding:2px 10px;border-radius:999px;white-space:nowrap}
+.p-done{background:var(--ok-soft);color:var(--ok)}
+.p-now{background:var(--crit-soft);color:var(--crit)}
+.p-todo{background:var(--wait-soft);color:var(--wait)}
+.p-ok{background:var(--ok-soft);color:var(--ok)}
+.p-warn{background:var(--warn-soft);color:var(--warn)}
+.p-crit{background:var(--crit-soft);color:var(--crit)}
+.p-wait{background:var(--wait-soft);color:var(--wait)}
+
+/* 見出し付きの節 */
+section{display:flex;flex-direction:column;gap:10px}
+h2{margin:0;font-family:var(--serif);font-weight:700;font-size:17px;color:var(--ink);padding-bottom:6px;border-bottom:2px solid var(--line-strong);text-wrap:balance}
+.lede{font-size:13px;color:var(--muted)}
+
+/* 表 */
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+thead th{font-size:11px;font-weight:500;letter-spacing:.06em;color:var(--faint);border-bottom:2px solid var(--line-strong);white-space:nowrap}
+tbody tr:last-child td{border-bottom:none}
+td.when{font-family:var(--mono);font-size:12.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+td.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+td.label{min-width:7em}
+td.st{text-align:right;width:1%}
+
+/* 核心（原因） */
+.cause{border:2px solid var(--crit);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:4px;background:var(--surface)}
+.cause .h{font-weight:700;color:var(--crit)}
+.cause p{font-size:14px}
+
+/* 対策チェック */
+.checks{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:1fr;gap:0 18px}
+@media(min-width:36rem){.checks{grid-template-columns:1fr 1fr}}
+.checks li{display:flex;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
+.checks .ck{flex:none;width:20px;height:20px;border-radius:50%;background:var(--ok-soft);color:var(--ok);font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;margin-top:2px}
+.checks b{display:block;font-size:14px}
+.checks span.n{font-size:13px;color:var(--muted)}
+
+/* 実証ログ */
+.proof{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-family:var(--mono);font-size:12.5px;line-height:1.85;overflow-x:auto;white-space:pre;color:var(--muted);font-variant-numeric:tabular-nums}
+.proof .mk{color:var(--faint)}
+.proof .mk.good{color:var(--ok);font-weight:500}
+
+/* 課題 */
+.issue{border-left:4px solid var(--st);background:var(--st-soft);padding:12px 16px;border-radius:0 12px 12px 0;display:flex;flex-direction:column;gap:4px}
+.issue .h{font-weight:700;color:var(--st)}
+.issue p{font-size:14px}
+
+/* 次にやること（実際に順番があるので番号） */
+.next{margin:0;padding-left:1.4em;display:flex;flex-direction:column;gap:6px;font-size:14px}
+.next li::marker{font-family:var(--mono);color:var(--muted)}
+
+/* AI用テキスト */
+.ai{background:var(--lilac);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.ai h2{border-bottom-color:var(--line-strong)}
+.ai-row{display:flex;gap:8px;flex-wrap:wrap}
+.btn{font:inherit;font-size:14px;font-weight:700;border:0;border-radius:999px;padding:9px 18px;min-height:40px;cursor:pointer;background:var(--ink);color:var(--paper)}
+.btn.sub{background:var(--surface);color:var(--ink);border:1px solid var(--line-strong);font-weight:500}
+.ai textarea{width:100%;min-height:180px;resize:vertical;font-family:var(--mono);font-size:12px;line-height:1.7;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:12px}
+.hint{font-size:12px;color:var(--muted);min-height:1.2em}
+
+footer{border-top:1px solid var(--line);padding-top:12px;font-size:12px;line-height:1.8;color:var(--faint);display:flex;flex-direction:column;gap:4px}
+footer .brand{font-family:var(--serif);font-weight:700;color:var(--muted)}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+
+<main class="sheet" id="sheet"></main>
+
+<script>
+(function(){
+  var R;
+  try{ R = JSON.parse(document.getElementById('report').textContent); }
+  catch(e){ document.getElementById('sheet').innerHTML = '<p>報告書のJSONが読めません：' + String(e.message) + '</p>'; return; }
+
+  var ST = { ok:'良好', warn:'注意', crit:'重大', wait:'保留' };
+  var MS = { done:'完了', now:'進行中', todo:'未着手' };
+
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  // **太字**、`コード`、[文字](https://…)を許す。見えているURL（https://…と、spefami.com/…）は、タップで開けるリンクにする（エスケープ後に変換）
+  function md(s){
+    var keep = [];
+    function hold(a){ keep.push(a); return '\u0000' + (keep.length - 1) + '\u0000'; }
+    function a(url, label){ return hold('<a href="' + url + '" target="_blank" rel="noopener">' + label + '</a>'); }
+    // 末尾の句読点は、リンクに含めない
+    function trim(u){ var m = u.match(/[.,;:!?]+$/); return m ? [u.slice(0, -m[0].length), m[0]] : [u, '']; }
+    return esc(s)
+      .replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, function(_, label, url){ return a(url, label); })
+      .replace(/https:\/\/(?:(?!&quot;)[^\s<>"'`）)」、。])+/g, function(u){ var r = trim(u); return a(r[0], r[0]) + r[1]; })
+      .replace(/(^|[^\w.\/@-])((?:www\.|admin\.)?spefami\.com(?:\/(?:(?!&quot;)[^\s<>"'`）)」、。])*)?)/g, function(_, pre, u){ var r = trim(u); return pre + a('https://' + r[0], r[0]) + r[1]; })
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/\u0000(\d+)\u0000/g, function(_, i){ return keep[+i]; });
+  }
+  function st(s){ return ST[s] ? s : 'wait'; }
+  var GEM = '<svg width="13" height="18" viewBox="0 0 26 36" aria-hidden="true"><polygon points="13,1 1,18 13,18" fill="#A9DDE2"/><polygon points="13,1 25,18 13,18" fill="#F0A9B9"/><polygon points="1,18 13,35 13,18" fill="#F0A9B9"/><polygon points="25,18 13,35 13,18" fill="#A9DDE2"/></svg>';
+
+  var g = R.gadget || {}, rp = R.report || {};
+  var id = (g.num ? '[' + g.num + '] ' : '') + (g.name || '');
+  document.title = (g.num ? '[' + g.num + '] ' : '') + (g.name || '号機') + '｜' + (rp.kind || '進捗報告');
+
+  var h = '';
+  if (R.sample) h += '<p class="sample">見本：' + esc(R.sample) + '</p>';
+
+  // ヘッダー
+  h += '<header><div class="eyebrow">' + GEM + '<span>' + esc(g.num ? (/^\d+$/.test(g.num) ? g.num + '号機' : g.num) : '号機') + '</span>' +
+       (rp.kind ? '<span class="kind">' + esc(rp.kind) + '</span>' : '') +
+       (g.version ? '<span>' + esc(g.version) + '</span>' : '') + '</div>' +
+       '<h1>' + esc(g.name || '号機名') + (g.reading ? '<span class="reading">' + esc(g.reading) + '</span>' : '') + '</h1>' +
+       '<p class="meta">' + [rp.date, rp.to ? rp.to + 'へ' : '', rp.by ? '報告：' + rp.by : ''].filter(Boolean).map(esc).join(' ／ ') + '</p></header>';
+
+  // 結論
+  if (R.verdict){
+    var v = R.verdict;
+    h += '<div class="verdict s-' + st(v.state) + '"><span class="h">' + md(v.headline) + '</span>' + (v.body ? '<p>' + md(v.body) + '</p>' : '') + '</div>';
+  }
+
+  // ステータス帯
+  if (R.status && R.status.length){
+    h += '<div class="status" role="list">' + R.status.map(function(x){
+      return '<div role="listitem" class="s-' + st(x.state) + '"><span class="k">' + esc(x.k) + '</span><span class="v">' + md(x.v) + '</span></div>';
+    }).join('') + '</div>';
+  }
+
+  // 進捗
+  var M = R.milestones || [];
+  if (M.length){
+    var done = M.filter(function(m){ return m.state === 'done'; }).length;
+    h += '<section class="progress" aria-labelledby="h-progress"><h2 id="h-progress">進捗</h2>' +
+      '<div class="meter"><span>' + done + ' / ' + M.length + '</span><div class="bar" style="--n:' + M.length + '">' +
+      M.map(function(m){ return '<i class="' + (m.state === 'done' ? 'done' : m.state === 'now' ? 'now' : '') + '"></i>'; }).join('') +
+      '</div><span>' + Math.round(done / M.length * 100) + '%</span></div>' +
+      '<ul class="ms">' + M.map(function(m){
+        var s = MS[m.state] ? m.state : 'todo';
+        return '<li class="' + s + '"><span class="t">' + md(m.title) + '</span><span class="pill p-' + s + '">' + MS[s] + '</span></li>';
+      }).join('') + '</ul></section>';
+  }
+
+  // 本文ブロック
+  (R.blocks || []).forEach(function(b, i){
+    var hid = 'h-b' + i;
+    var head = b.title ? '<h2 id="' + hid + '">' + esc(b.title) + '</h2>' : '';
+    var lede = b.lede ? '<p class="lede">' + md(b.lede) + '</p>' : '';
+    var body = '';
+    switch (b.type){
+      case 'text':
+        body = (b.body || []).map(function(p){ return '<p>' + md(p) + '</p>'; }).join('');
+        break;
+      case 'timeline':
+        var hd = b.head || ['日時', '内容'];
+        body = '<div class="tw"><table><thead><tr><th>' + esc(hd[0]) + '</th><th>' + esc(hd[1]) + '</th></tr></thead><tbody>' +
+          (b.rows || []).map(function(r){ return '<tr><td class="when">' + esc(r.when) + '</td><td>' + md(r.text) + '</td></tr>'; }).join('') +
+          '</tbody></table></div>';
+        break;
+      case 'cause':
+        body = '<div class="cause"><span class="h">' + md(b.headline) + '</span>' + (b.body ? '<p>' + md(b.body) + '</p>' : '') + '</div>';
+        break;
+      case 'checklist':
+        body = '<ul class="checks">' + (b.items || []).map(function(it){
+          return '<li><span class="ck" aria-hidden="true">✓</span><span><b>' + md(it.title) + '</b>' + (it.note ? '<span class="n">' + md(it.note) + '</span>' : '') + '</span></li>';
+        }).join('') + '</ul>';
+        break;
+      case 'proof':
+        var w = 0; (b.lines || []).forEach(function(l){ if (l.mark && l.text.length > w) w = l.text.length; });
+        body = '<div class="proof">' + (b.lines || []).map(function(l){
+          var pad = l.mark ? new Array(Math.max(2, w - l.text.length + 3)).join(' ') : '';
+          return esc(l.text) + (l.mark ? pad + '<span class="mk' + (l.good ? ' good' : '') + '">← ' + esc(l.mark) + '</span>' : '');
+        }).join('\n') + '</div>';
+        break;
+      case 'metrics':
+        body = '<div class="tw"><table><thead><tr><th>項目</th><th>予定・見積</th><th>実測</th><th class="st"><span class="sr">判定</span></th></tr></thead><tbody>' +
+          (b.rows || []).map(function(r){
+            var s = st(r.state);
+            return '<tr><td class="label">' + md(r.label) + '</td><td class="num">' + esc(r.plan) + '</td><td class="num"><b>' + esc(r.actual) + '</b></td><td class="st"><span class="pill p-' + s + '">' + ST[s] + '</span></td></tr>';
+          }).join('') + '</tbody></table></div>';
+        break;
+      case 'issues':
+        body = (b.items || []).map(function(it){
+          return '<div class="issue s-' + st(it.state) + '"><span class="h">' + md(it.title) + '</span>' + (it.body ? '<p>' + md(it.body) + '</p>' : '') + '</div>';
+        }).join('');
+        break;
+      default:
+        body = '<p class="lede">未対応のブロック：' + esc(b.type) + '</p>';
+    }
+    h += '<section' + (b.title ? ' aria-labelledby="' + hid + '"' : '') + '>' + head + lede + body + '</section>';
+  });
+
+  // 次にやること
+  if (R.next && R.next.length){
+    h += '<section aria-labelledby="h-next"><h2 id="h-next">次にやること</h2><ol class="next">' +
+      R.next.map(function(n){ return '<li>' + md(n) + '</li>'; }).join('') + '</ol></section>';
+  }
+
+  // AI用テキスト
+  h += '<section class="ai" aria-labelledby="h-ai"><h2 id="h-ai">AI用テキスト</h2>' +
+    '<p class="lede">同じ内容を装飾なしの文字にしたもの。クロ・クロコへの引き継ぎに貼るときに使う。</p>' +
+    '<div class="ai-row"><button type="button" class="btn" id="copy-txt">テキストをコピー</button><button type="button" class="btn sub" id="copy-json">JSONをコピー</button></div>' +
+    '<label class="sr" for="ai-out">AI用テキスト</label>' +
+    '<textarea id="ai-out" readonly></textarea><p class="hint" id="hint" role="status"></p></section>';
+
+  // フッター
+  h += '<footer>' + (R.footer ? '<p>' + md(R.footer) + '</p>' : '') +
+    '<p><span class="brand">SpaceFamilyCompany</span> ／ スペースガジェット研究所' + (g.repo ? ' ／ ' + esc(g.repo) : '') + '</p></footer>';
+
+  document.getElementById('sheet').innerHTML = h;
+
+  // ---- AI用テキストを同じJSONから組み立てる ----
+  function plain(s){ return String(s == null ? '' : s).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'); }
+  function toText(){
+    var L = [];
+    L.push('# ' + id + '｜' + (rp.kind || '進捗報告') + (g.version ? '（' + g.version + '）' : ''));
+    L.push([rp.date, rp.to ? '宛先: ' + rp.to : '', rp.by ? '報告: ' + rp.by : '', g.repo ? 'repo: ' + g.repo : ''].filter(Boolean).join(' / '));
+    if (R.verdict){ L.push(''); L.push('## 結論 [' + ST[st(R.verdict.state)] + ']'); L.push(plain(R.verdict.headline)); if (R.verdict.body) L.push(plain(R.verdict.body)); }
+    if (R.status && R.status.length){ L.push(''); L.push('## 状態'); R.status.forEach(function(x){ L.push('- ' + x.k + ': ' + x.v + ' [' + ST[st(x.state)] + ']'); }); }
+    if (M.length){
+      var d = M.filter(function(m){ return m.state === 'done'; }).length;
+      L.push(''); L.push('## 進捗 ' + d + '/' + M.length);
+      M.forEach(function(m){ L.push('- [' + (m.state === 'done' ? 'x' : ' ') + '] ' + plain(m.title) + (m.state === 'now' ? '（進行中）' : '')); });
+    }
+    (R.blocks || []).forEach(function(b){
+      L.push(''); L.push('## ' + (b.title || b.type));
+      if (b.lede) L.push(plain(b.lede));
+      if (b.type === 'text') (b.body || []).forEach(function(p){ L.push(plain(p)); });
+      if (b.type === 'timeline') (b.rows || []).forEach(function(r){ L.push('- ' + r.when + ': ' + plain(r.text)); });
+      if (b.type === 'cause'){ L.push(plain(b.headline)); if (b.body) L.push(plain(b.body)); }
+      if (b.type === 'checklist') (b.items || []).forEach(function(it){ L.push('- [x] ' + plain(it.title) + (it.note ? ' — ' + plain(it.note) : '')); });
+      if (b.type === 'proof') (b.lines || []).forEach(function(l){ L.push('    ' + l.text + (l.mark ? '  <- ' + l.mark : '')); });
+      if (b.type === 'metrics') (b.rows || []).forEach(function(r){ L.push('- ' + plain(r.label) + ': 予定 ' + r.plan + ' / 実測 ' + r.actual + ' [' + ST[st(r.state)] + ']'); });
+      if (b.type === 'issues') (b.items || []).forEach(function(it){ L.push('- [' + ST[st(it.state)] + '] ' + plain(it.title) + (it.body ? '：' + plain(it.body) : '')); });
+    });
+    if (R.next && R.next.length){ L.push(''); L.push('## 次にやること'); R.next.forEach(function(n, i){ L.push((i + 1) + '. ' + plain(n)); }); }
+    if (R.footer){ L.push(''); L.push('根拠: ' + plain(R.footer)); }
+    return L.join('\n');
+  }
+
+  var out = document.getElementById('ai-out'), hint = document.getElementById('hint');
+  out.value = toText();
+
+  function copy(text){
+    function ok(){ hint.textContent = 'コピーしました。'; }
+    function manual(){
+      out.value = text; out.focus(); out.select();
+      hint.textContent = 'コピーできませんでした。選択した状態にしたので、長押しでコピーしてください。';
+    }
+    try { navigator.clipboard.writeText(text).then(ok, manual); } catch(e){ manual(); }
+  }
+  document.getElementById('copy-txt').addEventListener('click', function(){ out.value = toText(); copy(out.value); });
+  document.getElementById('copy-json').addEventListener('click', function(){
+    var j = JSON.parse(document.getElementById('report').textContent); delete j.sample;
+    copy(JSON.stringify(j, null, 2));
+  });
+})();
+</script>
