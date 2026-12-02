@@ -24,3 +24,6 @@ __pycache__/
 # 清掃帳票の設定（単価・氏名を含むので公開しない）
 seisou.yml
 .pytest_cache/
+
+# 二重起動を防ぐためのファイル
+bot.lock

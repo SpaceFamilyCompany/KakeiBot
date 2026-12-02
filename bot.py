@@ -30,6 +30,7 @@ import yaml
 load_dotenv()
 
 import calendar_manager
+import books
 import ical_source
 import main_menu
 import reception
@@ -199,6 +200,7 @@ recent_talk:           dict[tuple[int, int], deque] = {}  # 直近3回のやり�
 pending_voice:         dict[tuple[int, int], dict] = {}  # 音声の確認待ち（ユーザーとチャンネルごと）
 pending_schedule:      dict[int, dict] = {}  # 予定入力中（ステップ管理）
 pending_schedule_edit: dict[int, dict] = {}  # 予定修正中
+pending_cleanup:       dict[int, dict] = {}  # 重複記録の削除の確認待ち
 
 
 # ────────────────────────────────────────────
@@ -778,6 +780,7 @@ def create_annual_summary(year: int, user_id: int = 0) -> Path:
         "その他":   "雑費",
         # config.yml の経費カテゴリ
         "仕入・消耗品費": "消耗品費",
+        "リネン・備品費":  "消耗品費",
         "水道光熱費":     "水道光熱費",
         "広告宣伝費":     "広告宣伝費",
         "外注費":         "外注工賃",
@@ -2204,6 +2207,7 @@ async def handle_voice(message: discord.Message) -> bool:
 HELP_TEXT = (
     "📖 **家計簿Botの使い方**\n\n"
     "🔘 **ボタンで操作** → 「メニュー」と送る\n"
+    "🔎 **記録の確認** → 「年間収支」「重複チェック 5月」\n"
     "🧹 **清掃** → 「10月の請求書」「今年の売り上げ」「物件設定」\n"
     "📸 **レシート記録** → 画像を送るだけ\n"
     "🎤 **声で頼む** → ボイスメッセージを送り、聞き取った内容を確認して「はい」\n"
@@ -2325,10 +2329,40 @@ async def start_manual(channel, user_id: int):
         "「キャンセル」で中止", view=back_view(user_id))
 
 
+async def check_duplicates(channel, user_id: int, argument: str):
+    now = datetime.now()
+    year, month = now.year, now.month
+    found = re.search(r"(?:(\d{4})[年/])?(\d{1,2})月?", argument)
+    if found:
+        year, month = int(found.group(1) or year), int(found.group(2))
+    if not valid_year_month(year, month):
+        await channel.send("❓ 年月を読み取れませんでした。例：「重複チェック 5月」")
+        return
+    auto, manual = books.find_duplicate_groups(load_records(year, month, user_id))
+    if not auto and not manual:
+        await channel.send(f"✅ {year}年{month}月に重複はありませんでした。")
+        return
+
+    def line(r):
+        return f"・{r.get('date')} {r.get('name')} ¥{r.get('amount', 0):,}"
+
+    if auto:
+        extra = [r for group in auto for r in group[1:]]
+        pending_cleanup[user_id] = {"year": year, "month": month, "ids": {r["id"] for r in extra},
+                                    "keep": [group[0] for group in auto]}
+        await channel.send((f"🔍 {year}年{month}月の二重記録が{len(extra)}件あります：\n"
+                            + "\n".join(map(line, extra))
+                            + "\n\n削除しますか？（最初の記録は残ります）「はい」で削除します。")[:1900])
+    if manual:
+        await channel.send((f"⚠️ 同じ画像で、内容や時刻が違う記録が{len(manual)}組あります。自動では消しません：\n"
+                            + "\n".join(line(r) for group in manual for r in group))[:1900])
+
+
 def reset_modes(user_id: int, channel_id: int):
     """経理モードや入力の途中、確認待ちを、すべてやめる。"""
     for state in (accounting_mode, pending_manual, pending_schedule, pending_schedule_edit, onboarding_state,
-                  pending_confirm, pending_date, pending_delete, pending_duplicate, pending_reply_edit):
+                  pending_confirm, pending_date, pending_delete, pending_duplicate, pending_reply_edit,
+                  pending_cleanup):
         state.pop(user_id, None)
     for state in (pending_action, pending_voice, recent_talk):
         state.pop((user_id, channel_id), None)
@@ -2483,6 +2517,26 @@ async def on_message(message: discord.Message):
         else:
             await start_accounting(message.channel, user_id)
         return
+
+    # ── 重複記録の整理 ──
+    cleanup = pending_cleanup.pop(user_id, None)
+    if cleanup and text_raw in YES_WORDS:
+        records = load_records(cleanup["year"], cleanup["month"], user_id)
+        kept = [r for r in records if r.get("id") not in cleanup["ids"] or r in cleanup["keep"]]
+        save_records(cleanup["year"], cleanup["month"], kept, user_id)
+        update_excel(cleanup["year"], cleanup["month"], kept, user_id)
+        await message.channel.send(f"🗑️ 重複していた記録を{len(records) - len(kept)}件削除しました。")
+        return
+    if text_raw.startswith("重複チェック") and is_allowed_channel(message.channel.id):
+        await check_duplicates(message.channel, user_id, text_raw[len("重複チェック"):])
+        return
+    yearly = re.fullmatch(r"(?:(\d{4})年|今年)?の?年間(?:の)?収支", text_raw)
+    if yearly and is_allowed_channel(message.channel.id):
+        year = int(yearly.group(1) or datetime.now().year)
+        if valid_year_month(year, 1):
+            months = {m: load_records(year, m, user_id) for m in range(1, 13)}
+            await message.channel.send(books.year_summary(year, months))
+            return
 
     # ── 経理モード中は質問をAIアドバイザーに転送 ──
     if accounting_mode.get(user_id):
@@ -3004,6 +3058,14 @@ async def on_message(message: discord.Message):
             saved_records = []
             receipt_saved = False
 
+            rec_list, problems = books.check_receipt_items(rec_list, CATEGORIES)
+            if rec_list is None:
+                await message.channel.send(
+                    f"⚠️ {problems[0]}。レシートは記録していません。「手入力」で記録してください。")
+                return
+            for problem in problems:
+                await message.channel.send(f"⚠️ {problem}")
+
             # ── 重複チェック ──────────────────────────────
             existing = load_records(date_obj.year, date_obj.month, user_id)
             total_new = sum(r.get("amount", 0) for r in rec_list)
@@ -3363,5 +3425,7 @@ async def on_error(event: str, *args, **kwargs):
 
 
 if __name__ == "__main__":
+    if not books.acquire_single_instance_lock(Path(__file__).with_name("bot.lock")):
+        raise SystemExit("このフォルダのBotは、すでに動いています。")
     print("kakeibo Bot starting...")
     bot.run(DISCORD_TOKEN)
