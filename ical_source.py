@@ -27,7 +27,9 @@ def urls() -> list[str]:
 
 
 def is_configured() -> bool:
-    return bool(urls())
+    """iCalのURLか、Googleのログイン情報（token.pickle）があれば True"""
+    import oauth_calendar
+    return bool(urls()) or oauth_calendar.is_available()
 
 
 def _download(url: str, number: int) -> bytes:
@@ -90,7 +92,19 @@ def parse(body: bytes, first: date, last: date) -> list[dict]:
 def fetch(first: date, last: date) -> list[dict]:
     """全部のカレンダーの予定を返す。1つでも読めなければ IcalError を出す。
     （一部だけで帳票を作ると、清掃の回数が足りなくなるため）"""
+    import oauth_calendar
     out, seen = [], set()
+    if oauth_calendar.is_available():
+        # Googleのログインで読んだ予定（本番と同じ方式）。同じ予定がiCalにもあれば、1件と数える
+        try:
+            found = oauth_calendar.fetch(first, last)
+        except oauth_calendar.OAuthCalendarError as e:
+            raise IcalError(str(e)) from None
+        for e in found:
+            key = (e["uid"] or id(e), e["day"])
+            if key not in seen:
+                seen.add(key)
+                out.append(e)
     for number, url in enumerate(urls(), 1):
         body = _download(url, number)
         try:
@@ -146,7 +160,7 @@ def diagnose(today: date) -> dict:
 def explain_empty(year: int, month: int, today: date) -> list[str]:
     """指定した月の予定が0件のとき、考えられる原因を行のリストで返す（通信する。予定名とURLは含めない）。"""
     if not is_configured():
-        return ["・カレンダーが未設定です。.env の CALENDAR_ICAL_URL に、iCal形式のURLを設定してください。"]
+        return ["・カレンダーが未設定です。.env の CALENDAR_ICAL_URL にiCal形式のURLを設定するか、Googleのログイン情報（token.pickle）を置いてください。"]
     try:
         d = diagnose(today)
     except IcalError as e:
