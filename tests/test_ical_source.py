@@ -186,6 +186,8 @@ def test_repeated_keywords_are_counted_once():
 
 
 def _explain(monkeypatch, events=None, error=None, url=True):
+    import oauth_calendar
+    monkeypatch.setattr(oauth_calendar, "is_available", lambda: False)  # このPCのtoken.pickleに左右されないようにする
     from datetime import date as d
     if url:
         monkeypatch.setenv("CALENDAR_ICAL_URL", SECRET)
