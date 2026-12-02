@@ -304,6 +304,22 @@ def ai_text(response) -> str:
     return text
 
 
+def _log_replies():
+    """Botが送る文章を、先頭だけログに残す（画像・ファイルの中身は残さない）。"""
+    original = discord.abc.Messageable.send
+
+    async def send(self, content=None, *args, **kwargs):
+        if content:
+            one = " ".join(str(content).split())
+            logger.info(f"💬 返信: {one[:160]}{'…' if len(one) > 160 else ''}")
+        return await original(self, content, *args, **kwargs)
+
+    discord.abc.Messageable.send = send
+
+
+_log_replies()
+
+
 async def send_long(channel, text: str, limit: int = 1900):
     """Discordの1通の上限（2,000字）を超えないように、行の区切りで分けて送る。"""
     while text:
