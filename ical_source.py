@@ -121,7 +121,7 @@ def title_matches(keyword: str, title: str) -> bool:
 
 def count_by_keywords(events: list[dict], keywords: list[str]) -> dict:
     """言葉を含む予定を数える。合算では、複数の言葉に当たる予定も1件と数える。"""
-    keywords = [k.strip() for k in keywords if k and k.strip()]
+    keywords = list(dict.fromkeys(k.strip() for k in keywords if k and k.strip()))
     per_keyword = {k: 0 for k in keywords}
     per_month: dict[tuple[int, int], int] = {}
     total = 0

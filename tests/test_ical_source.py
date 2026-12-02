@@ -175,3 +175,11 @@ def test_keyword_count_is_union_and_ignores_width_and_digits_inside_numbers():
     assert r["per_month"] == {(2026, 8): 2, (2026, 9): 2}
     assert ical_source.count_by_keywords(events, ["メロウ"])["total"] == 1       # 半角カナも一致する
     assert ical_source.count_by_keywords(events, ["", " "])["total"] == 0
+
+
+def test_repeated_keywords_are_counted_once():
+    from datetime import date as d
+    events = [{"day": d(2026, 8, 1), "title": "CASA01", "time": "", "description": "", "uid": "1"},
+              {"day": d(2026, 8, 2), "title": "02", "time": "", "description": "", "uid": "2"}]
+    r = ical_source.count_by_keywords(events, ["01", "02", "01", " 01 "])
+    assert r["per_keyword"] == {"01": 1, "02": 1} and r["total"] == 2
