@@ -70,3 +70,9 @@ def test_cleaning_request_text():
     base = {"year": 2026, "month": 10, "target": "物件A", "document": "明細"}
     assert reception.cleaning_request(base) == "2026年10月の物件Aの明細"
     assert reception.cleaning_request({**base, "target": "", "document": "請求書"}) == "2026年10月の請求書"
+
+
+def test_system_prompt_has_hints_and_inference_rules():
+    text = reception.build_system(datetime(2026, 12, 2), ["その他経費"], None, ["CASA01", "Reef Stay"])
+    assert "CASA01、Reef Stay" in text and "推測" in text and "calendar_count" in text
+    assert "なし" in reception.build_system(datetime(2026, 12, 2), ["その他経費"], None).splitlines()[-1]
