@@ -136,6 +136,35 @@ def count_by_keywords(events: list[dict], keywords: list[str]) -> dict:
     return {"total": total, "per_keyword": per_keyword, "per_month": dict(sorted(per_month.items()))}
 
 
+def diagnose(today: date) -> dict:
+    """前後1年の予定の件数と、いちばん古い・新しい予定の日付を返す（予定名とURLは返さない）。"""
+    events = fetch(today - timedelta(days=366), today + timedelta(days=366))
+    days = [e["day"] for e in events]
+    return {"total": len(events), "first": min(days) if days else None, "last": max(days) if days else None}
+
+
+def explain_empty(year: int, month: int, today: date) -> list[str]:
+    """指定した月の予定が0件のとき、考えられる原因を行のリストで返す（通信する。予定名とURLは含めない）。"""
+    if not is_configured():
+        return ["・カレンダーが未設定です。.env の CALENDAR_ICAL_URL に、iCal形式のURLを設定してください。"]
+    try:
+        d = diagnose(today)
+    except IcalError as e:
+        return [f"・{e}"]
+    if d["total"] == 0:
+        lines = ["・前後1年のあいだに、このカレンダーの予定が1件もありません。URLが別のカレンダーのものか、予定が入っていない可能性があります。"]
+    else:
+        last = d["last"]
+        lines = [f"・このカレンダーから読み取れた最後の予定は、{last.year}年{last.month}月{last.day}日です（前後1年の予定は{d['total']}件）。"]
+        if (last.year, last.month) < (year, month):
+            lines.append(f"・{year}年{month}月の予定は、このカレンダーにまだありません。{month}月の予定を入れたカレンダーが、"
+                         "設定したURLのカレンダーと同じかを確認してください。違うときは、そのカレンダーのiCal形式のURLも、カンマで区切って並べて設定できます。")
+        else:
+            lines.append(f"・予定はほかの月にはありますが、{year}年{month}月だけ入っていません。")
+    lines.append("・GoogleカレンダーでのiCalの反映には、時間がかかることがあります。入れたばかりの予定は、しばらくしてからもう一度試してください。")
+    return lines
+
+
 def format_line(e: dict) -> str:
     d = e["day"]
     return f"🗓️ {d.month}/{d.day}（{WEEKDAYS[d.weekday()]}）{e['time'] or '終日'}　{e['title'] or '（無題）'}"

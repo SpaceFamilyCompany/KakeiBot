@@ -1844,6 +1844,24 @@ class InvalidAction(Exception):
     """AIが読み取った内容に問題がある（利用者にそのまま見せる）"""
 
 
+NL = "\n"
+
+
+def months_with_records_text(user_id: int) -> str:
+    """記録がある月を、案内の1行にして返す。"""
+    found = []
+    for p in sorted((KAKEIBO_DIR / str(user_id)).glob("*/*/records.json")):
+        try:
+            n = len(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if n:
+            found.append(f"{p.parent.parent.name}年{int(p.parent.name[:2])}月（{n}件）")
+    if not found:
+        return "・記録がある月は、まだありません（この記録は、本番のBotとは別のデータです）。"
+    return "・記録がある月：" + "、".join(found[-6:])
+
+
 def clamp_days(value, default: int = 7) -> int:
     """AIが返した日数を、1〜366日に収める（極端な値で止まらないように）。"""
     try:
@@ -2069,6 +2087,11 @@ async def count_calendar(message: discord.Message, intent: dict):
     lines = [f"🗓️ 「{words}」を含む予定（{period}）"]
     if result["total"] == 0:
         lines.append(f"該当する予定は、ありませんでした（この期間の予定は全部で{len(events)}件です）。")
+        lines.append("【考えられる原因】")
+        if not events:
+            lines += await asyncio.to_thread(ical_source.explain_empty, year, m2, datetime.now().date())
+        else:
+            lines.append("・この期間に予定はありますが、予定名に言葉が入っていません。別の書き方（略称など）で試してください。")
     else:
         lines.append(f"合計：**{result['total']}件**" + ("（同じ予定は1件と数えます）" if len(keywords) > 1 else ""))
         lines.append("月別：" + " / ".join(f"{m}月 {n}件" for (_, m), n in result["per_month"].items()))
@@ -2977,7 +3000,9 @@ async def on_message(message: discord.Message):
             return
         records = load_records(t_year, t_month, user_id)
         if not records:
-            await message.channel.send(f"📭 {t_year}年{t_month}月の記録はまだありません。")
+            await message.channel.send(
+                f"📭 {t_year}年{t_month}月の記録はまだありません。" + NL + "【考えられる原因】" + NL
+                + "・この月に、レシートや支出をまだ記録していません。" + NL + months_with_records_text(user_id))
             return
         await message.channel.send(build_summary(t_year, t_month, records))
         return
@@ -3080,6 +3105,9 @@ async def on_message(message: discord.Message):
                 else:
                     cal = ["🗓️ **カレンダーの予定**\n"]
                     cal += [ical_source.format_line(e) for e in events[:30]] or ["予定はありません。"]
+                    if not events:
+                        cal.append("【考えられる原因】")
+                        cal += await asyncio.to_thread(ical_source.explain_empty, until.year, until.month, now.date())
                     if len(events) > 30:
                         cal.append(f"…他 {len(events) - 30} 件")
                     await message.channel.send("\n".join(cal)[:1900])

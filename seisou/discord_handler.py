@@ -22,7 +22,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import discord
 
-from ical_source import IcalError
+from ical_source import IcalError, explain_empty
+from ical_source import is_configured as ical_configured
 
 from . import config as cfgmod
 from . import ledger, render
@@ -102,9 +103,22 @@ async def handle(message: discord.Message) -> bool:
                 "共有されているかを確認してください。")
             return True
         mj = ledger.build_jobs(events, year, month, cfg)
-        if not mj.jobs:
-            note = f"（カレンダーの予定は{len(events)}件ありましたが、物件名が一致する予定はありませんでした。）" if events else ""
-            await message.channel.send(f"{year}年{month}月は、対象の作業の記録がありません。{note}")
+        wanted = list(cfg.properties) if (req.kind == "invoice" or not req.targets) else [p for ps, _ in req.targets for p in ps]
+        if not any(j.prop in wanted for j in mj.jobs):
+            lines = [f"{year}年{month}月は、対象の作業の記録がありません。", "【考えられる原因】"]
+            if not events:
+                if ical_configured():
+                    lines += await asyncio.to_thread(explain_empty, year, month, today)
+                else:
+                    lines.append(f"・Googleカレンダーに、{year}年{month}月の予定がありません（または読み取れていません）。")
+            elif not mj.jobs:
+                lines.append(f"・カレンダーに{len(events)}件の予定がありますが、物件名（seisou.yml）に一致する予定がありません。"
+                             "物件名か別の書き方を、seisou.yml に追加してください。")
+            else:
+                names = "・".join(p.name for p in wanted[:5])
+                lines.append(f"・{names}の予定はありません。ほかの物件の予定は{len(mj.jobs)}件あります。"
+                             "予定名に物件名が入っているかを確認してください。")
+            await message.channel.send("\n".join(lines))
             return True
 
         docs = _build(req, mj, cfg, today)
