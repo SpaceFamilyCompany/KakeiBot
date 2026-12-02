@@ -1058,12 +1058,27 @@ JSONのみ返してください。"""
     return None
 
 
+def reception_hints() -> list[str]:
+    """清掃の設定にある物件名・別名・グループ名。聞き間違いや略称を推測する手がかりとして、受付AIに渡す。
+    単価・担当者名・請求先は渡さない。"""
+    try:
+        from seisou import config as seisou_config
+        cfg = seisou_config.load()
+    except Exception:
+        return []
+    names = []
+    for p in cfg.properties:
+        names += [p.name, *p.aliases]
+    names += list(cfg.groups)
+    return list(dict.fromkeys(n for n in names if n))[:60]
+
+
 async def ask_ai_intent(text: str, now: datetime, last_ctx: dict | None,
                         recent=(), pending: str = "") -> dict:
     """受付AIに、使う機能を選んでもらう。失敗したら reception.ReceptionError を出す。"""
     return await asyncio.to_thread(
         reception.decide, ai_client, CONFIG["ai"]["reception_model"], text, now, CATEGORIES,
-        last_ctx["record"] if last_ctx else None, list(recent), pending)
+        last_ctx["record"] if last_ctx else None, list(recent), pending, reception_hints())
 
 
 async def ask_ai_category_advice(description: str, record: dict | None = None) -> str:
@@ -2010,6 +2025,40 @@ async def execute_action(message: discord.Message, state: dict, now: datetime):
         return
 
 
+async def count_calendar(message: discord.Message, intent: dict):
+    """予定名に言葉が入っている予定を数える。予定名は表示しない。"""
+    if not ical_source.is_configured():
+        await message.channel.send("⚠️ カレンダーが未設定のため、予定を数えられません。")
+        return
+    keywords = [k.strip() for k in intent["keywords"] if k.strip()][:10]
+    year, m1, m2 = intent["year"], intent["month_from"], intent["month_to"]
+    if not keywords or not 2000 <= year <= 2100 or not 1 <= m1 <= m2 <= 12:
+        await message.channel.send("❓ 数える言葉と期間を読み取れませんでした。例：「今年の01と02の合算」")
+        return
+    first = datetime(year, m1, 1).date()
+    last = ((datetime(year, m2, 28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)).date()
+    try:
+        async with message.channel.typing():
+            events = await asyncio.to_thread(ical_source.fetch, first, last)
+    except ical_source.IcalError as e:
+        logger.warning(f"カレンダー取得に失敗: {e}")
+        await message.channel.send(f"⚠️ {e}")
+        return
+    result = ical_source.count_by_keywords(events, keywords)
+    words = "」「".join(keywords)
+    period = f"{year}年{m1}月" if m1 == m2 else f"{year}年{m1}〜{m2}月"
+    lines = [f"🗓️ 「{words}」を含む予定（{period}）"]
+    if result["total"] == 0:
+        lines.append(f"該当する予定は、ありませんでした（この期間の予定は全部で{len(events)}件です）。")
+    else:
+        lines.append(f"合計：**{result['total']}件**" + ("（同じ予定は1件と数えます）" if len(keywords) > 1 else ""))
+        lines.append("月別：" + " / ".join(f"{m}月 {n}件" for (_, m), n in result["per_month"].items()))
+        if len(keywords) > 1:
+            lines.append("言葉ごと：" + " / ".join(f"「{k}」{n}件" for k, n in result["per_keyword"].items()))
+    lines.append("※ 予定名に言葉が入っている予定を数えています（予定名は表示しません）。違う意味の予定が混ざることがあります。")
+    await message.channel.send("\n".join(lines))
+
+
 async def handle_voice(message: discord.Message) -> bool:
     """ボイスメッセージを文字にして確認する。ここで処理が終わったら True。
     「はい」なら message を聞き取った文に置き換えて False を返し、通常の処理に進める。"""
@@ -2866,6 +2915,11 @@ async def on_message(message: discord.Message):
     # 記録・変更・登録は、内容を見せて「はい」と確認してから実行する
     if action in reception.CONFIRM_ACTIONS:
         await propose_action(message, intent, now, last_ctx["record"] if last_ctx else None)
+        return
+
+    # カレンダーの予定を、言葉で数える（過去の予定も数える。読むだけ）
+    if action == "calendar_count":
+        await count_calendar(message, intent)
         return
 
     # 民泊清掃の帳票（作るだけで、記録は変えない）

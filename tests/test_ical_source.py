@@ -163,3 +163,15 @@ def test_calendar_id_is_optional_only_with_ical(monkeypatch):
         config.parse(text)
     monkeypatch.setenv("CALENDAR_ICAL_URL", SECRET)
     assert config.parse(text).calendar_ids == []
+
+
+def test_keyword_count_is_union_and_ignores_width_and_digits_inside_numbers():
+    from datetime import date as d
+    ev = lambda day, title: {"day": day, "title": title, "time": "", "description": "", "uid": title}
+    events = [ev(d(2026, 8, 1), "CASA01"), ev(d(2026, 8, 2), "０１"), ev(d(2026, 9, 3), "casa02"), ev(d(2026, 9, 4), "01 02"),
+              ev(d(2026, 9, 5), "2001"), ev(d(2026, 9, 6), "ﾒﾛｳin13:30"), ev(d(2026, 10, 7), "休み")]
+    r = ical_source.count_by_keywords(events, ["01", "02"])
+    assert r["total"] == 4 and r["per_keyword"] == {"01": 3, "02": 2}
+    assert r["per_month"] == {(2026, 8): 2, (2026, 9): 2}
+    assert ical_source.count_by_keywords(events, ["メロウ"])["total"] == 1       # 半角カナも一致する
+    assert ical_source.count_by_keywords(events, ["", " "])["total"] == 0

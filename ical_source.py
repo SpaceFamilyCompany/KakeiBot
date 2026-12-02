@@ -6,6 +6,8 @@ URLを知っている人は予定を見られるので、URLをエラーやロ�
 """
 
 import os
+import re
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 import requests
@@ -103,6 +105,35 @@ def fetch(first: date, last: date) -> list[dict]:
                 seen.add(key)
                 out.append(e)
     return sorted(out, key=lambda e: (e["day"], e["time"]))
+
+
+def title_matches(keyword: str, title: str) -> bool:
+    """予定名に言葉が入っているか。全角半角・大文字小文字は区別しない。
+    数字だけの言葉（「01」）は、別の数字の一部（「2001」）には一致させない。"""
+    k = unicodedata.normalize("NFKC", keyword or "").lower().strip()
+    t = unicodedata.normalize("NFKC", title or "").lower()
+    if not k:
+        return False
+    if k.isdigit():
+        return re.search(rf"(?<!\d){re.escape(k)}(?!\d)", t) is not None
+    return k in t
+
+
+def count_by_keywords(events: list[dict], keywords: list[str]) -> dict:
+    """言葉を含む予定を数える。合算では、複数の言葉に当たる予定も1件と数える。"""
+    keywords = [k.strip() for k in keywords if k and k.strip()]
+    per_keyword = {k: 0 for k in keywords}
+    per_month: dict[tuple[int, int], int] = {}
+    total = 0
+    for e in events:
+        hit = [k for k in keywords if title_matches(k, e["title"])]
+        for k in hit:
+            per_keyword[k] += 1
+        if hit:
+            total += 1
+            key = (e["day"].year, e["day"].month)
+            per_month[key] = per_month.get(key, 0) + 1
+    return {"total": total, "per_keyword": per_keyword, "per_month": dict(sorted(per_month.items()))}
 
 
 def format_line(e: dict) -> str:
