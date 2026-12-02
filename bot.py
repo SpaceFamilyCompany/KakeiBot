@@ -2201,7 +2201,7 @@ async def on_message(message: discord.Message):
         return
 
     # 清掃の帳票コマンド（明細 / 請求書 / 支払明細）
-    if seisou and await seisou.handle(message):
+    if seisou and await seisou.handle(message, defer_unknown=True):
         return
 
     # ── 重複追加の確認応答 ──────────────────────────────
@@ -2985,7 +2985,7 @@ async def on_message(message: discord.Message):
         return
 
     # 民泊清掃の帳票（作るだけで、記録は変えない）
-    if action == "cleaning" and intent["document"] == "集計":
+    if action == "cleaning" and (intent["document"] == "集計" or intent["month_to"] != intent["month"]):
         if not (seisou and await seisou.summarize(message, intent)):
             await message.channel.send("❓ 集計できませんでした。「今年の売り上げ」のように送ってください。")
         return

@@ -159,8 +159,9 @@ async def summarize(message: discord.Message, intent: dict) -> bool:
     return True
 
 
-async def handle(message: discord.Message) -> bool:
-    """清掃コマンドなら処理して True。それ以外は False を返して家計簿の処理に回す。"""
+async def handle(message: discord.Message, defer_unknown: bool = False) -> bool:
+    """清掃コマンドなら処理して True。それ以外は False を返して家計簿の処理に回す。
+    defer_unknown=True のとき、読み取れない言葉があれば処理せず False を返す（受付AIに任せる）。"""
     text = (message.content or "").strip()
     if text in HELP_WORDS:
         if not _channel_ok(message):
@@ -182,6 +183,8 @@ async def handle(message: discord.Message) -> bool:
     if req is None:
         return False
     if req.unknown:
+        if defer_unknown:
+            return False
         await message.channel.send(
             f"⚠️ 「{req.unknown}」が分かりませんでした。物件名・グループ名・担当者名を確認してください。\n"
             "登録済み: " + "、".join([p.name for p in cfg.properties] + list(cfg.groups)))
