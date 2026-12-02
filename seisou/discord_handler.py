@@ -63,6 +63,41 @@ def _channel_ok(message: discord.Message) -> bool:
     return not ids or message.channel.id in ids
 
 
+def data_for_ai(today: date, past_days: int = 90, future_days: int = 31, max_events: int = 250) -> str:
+    """経理AIに渡す、清掃の売上（今年・月別・物件別）と予定の一覧。同期関数なので to_thread で呼ぶこと。"""
+    lines = []
+    try:
+        cfg = cfgmod.load()
+        events = _fetch_range(cfg, today.year, 1, 12)
+    except Exception as e:  # 読めないことも、AIに正しく伝える
+        logger.warning(f"経理AI用のカレンダー取得に失敗: {type(e).__name__}")
+        return "カレンダー：読み取れませんでした。"
+    lines.append(f"清掃の売上（{today.year}年。予定表の予定×単価。ランドリー代・備品代は含まない）")
+    total_n = total_a = 0
+    for m in range(1, 13):
+        jobs = ledger.build_jobs(events, today.year, m, cfg).jobs
+        if not jobs:
+            continue
+        per = {}
+        for j in jobs:
+            n, a = per.get(j.prop.name, (0, 0))
+            per[j.prop.name] = (n + 1, a + j.price)
+        amount = sum(a for _, a in per.values())
+        total_n, total_a = total_n + len(jobs), total_a + amount
+        state = "予定を含む" if (today.year, m) >= (today.year, today.month) else "実績"
+        lines.append(f"{m}月（{state}）：{len(jobs)}件 {ledger.yen(amount)}／"
+                     + "、".join(f"{k} {n}件 {ledger.yen(a)}" for k, (n, a) in per.items()))
+    lines.append(f"合計：{total_n}件 {ledger.yen(total_a)}（税の扱い：{cfg.tax_mode}）")
+    zero = [p.name for p in cfg.properties if not p.price]
+    if zero:
+        lines.append("単価が未入力（金額は0円で計算）：" + "、".join(zero))
+    first, last = today - timedelta(days=past_days), today + timedelta(days=future_days)
+    near = [e for e in events if first <= e["day"] <= last]
+    lines.append(f"予定の一覧（{first}〜{last}。年をまたぐ分は含まない。{len(near)}件）")
+    lines += [f"{e['day']} {str(e.get('title') or '')[:60]}" for e in sorted(near, key=lambda e: e["day"])[-max_events:]]
+    return "\n".join(lines)
+
+
 async def handle_menu(message: discord.Message) -> bool:
     if not _channel_ok(message):
         return False
