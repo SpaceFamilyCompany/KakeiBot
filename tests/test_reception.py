@@ -80,7 +80,7 @@ def test_system_prompt_has_hints_and_inference_rules():
 
 def test_inference_rules_and_combined_statement_request():
     text = reception.build_system(datetime(2026, 12, 2), ["その他経費"], None, ["物件A", "物件B"])
-    assert "物権" in text and "search を選ばず" in text and "target に物件名をすべて" in text
+    assert "雪華" in text and "読みが同じか近い" in text and "search を選ばず" in text and "target に物件名をすべて" in text
     from datetime import date
     from seisou import config, ledger
     cfg = config.parse("properties:\n" + "".join(f"  - {{name: {n}, price: 1, wage: 1}}\n" for n in ("物件A", "物件B", "物件E"))
