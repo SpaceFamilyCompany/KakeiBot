@@ -25,6 +25,7 @@ BUTTONS = [
     ("properties", "物件の設定", discord.ButtonStyle.success, 1),
     ("schedule_week", "今週の予定", discord.ButtonStyle.secondary, 2),
     ("schedule_add", "予定を登録", discord.ButtonStyle.secondary, 2),
+    ("accounting", "経理AIに相談", discord.ButtonStyle.primary, 3),
     ("profile", "事業の設定", discord.ButtonStyle.secondary, 3),
     ("help", "使い方", discord.ButtonStyle.secondary, 3),
 ]

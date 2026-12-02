@@ -2239,16 +2239,6 @@ async def _menu_summary(channel, user, months_ago: int):
     await channel.send(build_summary(year, month, records))
 
 
-async def _menu_manual(channel, user):
-    pending_manual[user.id] = {"receipt_bytes": None, "receipt_ext": None, "sent_at": datetime.now()}
-    await channel.send("✍️ 手入力します。店名と金額を送ってください（例：コンビニ 500円）。やめるときは「中止」。", view=back_view(user.id))
-
-
-async def _menu_schedule_add(channel, user):
-    pending_schedule[user.id] = {"current_step": "title", "draft": {}, "at": datetime.now()}
-    await channel.send("📅 **予定を登録します！**\n\n📝 タイトルを入力してください：\n（「中止」でいつでもやめられます）", view=back_view(user.id))
-
-
 async def _menu_schedule_week(channel, user):
     today = datetime.now().date()
     until = today + timedelta(days=7)
@@ -2269,12 +2259,6 @@ async def _menu_schedule_week(channel, user):
         lines.append("**Botに登録した予定**")
         lines += [schedule_manager.format_schedule_line(i) for i in items[:20]]
     await channel.send("\n".join(lines)[:1900])
-
-
-async def _menu_profile(channel, user):
-    onboarding_state[user.id] = {"step": 1}
-    await channel.send("⚙️ **事業プロフィールを設定します。**\n\n**Q1. 事業の種類を教えてください。**\n"
-                       "例：清掃業 / 個人事業主 / 飲食店\n\n「スキップ」で省略", view=back_view(user.id))
 
 
 async def _menu_help(channel, user):
@@ -2303,6 +2287,44 @@ async def _menu_document(channel, user, text: str):
         await channel.send("❓ このチャンネルでは、清掃の書類を作れません。")
 
 
+# ── 経理モードや入力を始める（言葉・キーワード・ボタンの、どこから来ても同じ） ──
+async def start_accounting(channel, user_id: int):
+    accounting_mode[user_id] = True
+    await channel.send(
+        "📊 **経理モードに入りました。**\n\n"
+        "税務・経理に関する質問をどうぞ。売上と予定のデータも使って答えます。\n"
+        "例：「今年の売上を評価して」「インボイス登録すべき？」「家事按分の計算方法」\n\n"
+        "「終了」で家計簿モードに戻ります。", view=back_view(user_id))
+
+
+async def start_onboarding(channel, user_id: int,
+                           lead: str = "⚙️ **事業プロフィールを設定します。**"):
+    onboarding_state[user_id] = {"step": 1}
+    await channel.send(
+        f"{lead}\n\n"
+        "**Q1. 事業の種類を教えてください。**\n"
+        "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
+        "「スキップ」で省略", view=back_view(user_id))
+
+
+async def start_schedule(channel, user_id: int):
+    pending_schedule[user_id] = {"current_step": "title", "draft": {}, "at": datetime.now()}
+    await channel.send(
+        "📅 **予定を登録します！**\n\n"
+        "📝 タイトルを入力してください：\n例：仕込み、打ち合わせ、定休日\n\n"
+        "（「中止」でいつでもやめられます）", view=back_view(user_id))
+
+
+async def start_manual(channel, user_id: int):
+    pending_manual[user_id] = {"receipt_bytes": None, "receipt_ext": None, "sent_at": datetime.now()}
+    await channel.send(
+        "✏️ 何を買いましたか？普通に教えてください。\n\n"
+        "例：「ジュース160円」\n"
+        "　　「昨日スーパーで3200円」\n"
+        "　　「5/15 ランチ代 1800円 仕事」\n\n"
+        "「キャンセル」で中止", view=back_view(user_id))
+
+
 def reset_modes(user_id: int, channel_id: int):
     """経理モードや入力の途中、確認待ちを、すべてやめる。"""
     for state in (accounting_mode, pending_manual, pending_schedule, pending_schedule_edit, onboarding_state,
@@ -2326,11 +2348,12 @@ async def open_main_menu(channel, user):
     actions = {
         "summary_this": lambda c, u: _menu_summary(c, u, 0),
         "summary_last": lambda c, u: _menu_summary(c, u, 1),
-        "manual": _menu_manual,
+        "manual": lambda c, u: start_manual(c, u.id),
         "schedule_week": _menu_schedule_week,
-        "schedule_add": _menu_schedule_add,
-        "profile": _menu_profile,
+        "schedule_add": lambda c, u: start_schedule(c, u.id),
+        "profile": lambda c, u: start_onboarding(c, u.id),
         "help": _menu_help,
+        "accounting": lambda c, u: start_accounting(c, u.id),
     }
     if seisou:
         actions["cleaning_year"] = _menu_cleaning_year
@@ -2458,14 +2481,7 @@ async def on_message(message: discord.Message):
                 "📒 経理モードを終了しました。通常の家計簿モードに戻ります。"
             )
         else:
-            accounting_mode[user_id] = True
-            await message.channel.send(
-                "📊 **経理モードに入りました。**\n\n"
-                "税務・経理に関する質問をどうぞ。\n"
-                "例：「接待交際費の上限は？」「インボイス登録すべき？」「家事按分の計算方法」\n\n"
-                "💡 簡単な質問はHaiku、専門的な質問はSonnetが自動で回答します。\n"
-                "「終了」で家計簿モードに戻ります。", view=back_view(user_id)
-            )
+            await start_accounting(message.channel, user_id)
         return
 
     # ── 経理モード中は質問をAIアドバイザーに転送 ──
@@ -3081,42 +3097,19 @@ async def on_message(message: discord.Message):
     # ── キーワード直接判定（AIコスト節約・確実動作）──
     text_stripped = text.strip()
     if text_stripped in ["経理相談", "税務相談", "経費相談"]:
-        accounting_mode[user_id] = True
-        await message.channel.send(
-            "📊 **経理モードに入りました。**\n\n"
-            "税務・経理に関する質問をどうぞ。\n"
-            "「終了」で家計簿モードに戻ります。", view=back_view(user_id)
-        )
+        await start_accounting(message.channel, user_id)
         return
 
     if text_stripped in ["設定", "せってい", "初期設定", "再設定"]:
-        onboarding_state[user_id] = {"step": 1}
-        await message.channel.send(
-            "⚙️ **事業プロフィールを設定します。**\n\n"
-            "**Q1. 事業の種類を教えてください。**\n"
-            "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
-            "「スキップ」で省略", view=back_view(user_id)
-        )
+        await start_onboarding(message.channel, user_id)
         return
 
     if text_stripped in ["予定登録", "予定追加"]:
-        pending_schedule[user_id] = {"current_step": "title", "draft": {}, "at": now}
-        await message.channel.send(
-            "📅 **予定を登録します！**\n\n"
-            "📝 タイトルを入力してください：\n例：仕込み、打ち合わせ、定休日\n\n"
-            "（「中止」でいつでもやめられます）", view=back_view(user_id)
-        )
+        await start_schedule(message.channel, user_id)
         return
 
     if text_stripped in ["手入力", "てにゅうりょく", "直接入力", "入力"]:
-        pending_manual[user_id] = {"receipt_bytes": None, "receipt_ext": None, "sent_at": now}
-        await message.channel.send(
-            "✏️ 何を買いましたか？普通に教えてください。\n\n"
-            "例：「ジュース160円」\n"
-            "　　「昨日スーパーで3200円」\n"
-            "　　「5/15 ランチ代 1800円 仕事」\n\n"
-            "「キャンセル」で中止", view=back_view(user_id)
-        )
+        await start_manual(message.channel, user_id)
         return
 
     # ── 初回ユーザー検知：設定未完了なら先にオンボーディング ──
@@ -3124,13 +3117,8 @@ async def on_message(message: discord.Message):
     import re as _re
     has_amount = bool(_re.search(r'[0-9０-９]+', text))
     if not is_onboarding_done() and user_id not in onboarding_state and not has_amount:
-        onboarding_state[user_id] = {"step": 1}
-        await message.channel.send(
-            "👋 はじめまして！まず簡単な初期設定をさせてください（3問だけ）。\n\n"
-            "**Q1. 事業の種類を教えてください。**\n"
-            "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
-            "「スキップ」で省略", view=back_view(user_id)
-        )
+        await start_onboarding(message.channel, user_id,
+                               "👋 はじめまして！まず簡単な初期設定をさせてください（3問だけ）。")
         return
 
     last_ctx = last_record_context.get(user_id)
@@ -3236,14 +3224,7 @@ async def on_message(message: discord.Message):
 
     # 手入力モード
     if action == "manual":
-        pending_manual[user_id] = {"receipt_bytes": None, "receipt_ext": None, "sent_at": now}
-        await message.channel.send(
-            "✏️ 何を買いましたか？普通に教えてください。\n\n"
-            "例：「ジュース160円」\n"
-            "　　「昨日スーパーで3200円」\n"
-            "　　「5/15 ランチ代 1800円 仕事」\n\n"
-            "「キャンセル」で中止", view=back_view(user_id)
-        )
+        await start_manual(message.channel, user_id)
         return
 
     # 過去記録の検索

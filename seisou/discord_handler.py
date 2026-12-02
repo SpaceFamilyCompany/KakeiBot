@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import io
 import logging
 import os
@@ -27,9 +26,11 @@ from ical_source import IcalError, explain_empty
 from ical_source import is_configured as ical_configured
 
 from . import config as cfgmod
-from . import ledger, render
+from . import ledger, render, summary
 from .calendar_source import fetch_month
 from .menu import open_menu
+
+data_for_ai = summary.data_for_ai  # bot.py の経理AIが使う
 
 logger = logging.getLogger("kakeibo")
 JST = timezone(timedelta(hours=9))
@@ -63,60 +64,11 @@ def _channel_ok(message: discord.Message) -> bool:
     return not ids or message.channel.id in ids
 
 
-def data_for_ai(today: date, past_days: int = 90, future_days: int = 31, max_events: int = 250) -> str:
-    """経理AIに渡す、清掃の売上（今年・月別・物件別）と予定の一覧。同期関数なので to_thread で呼ぶこと。"""
-    lines = []
-    try:
-        cfg = cfgmod.load()
-        events = _fetch_range(cfg, today.year, 1, 12)
-    except Exception as e:  # 読めないことも、AIに正しく伝える
-        logger.warning(f"経理AI用のカレンダー取得に失敗: {type(e).__name__}")
-        return "カレンダー：読み取れませんでした。"
-    lines.append(f"清掃の売上（{today.year}年。予定表の予定×単価。ランドリー代・備品代は含まない）")
-    total_n = total_a = 0
-    for m in range(1, 13):
-        jobs = ledger.build_jobs(events, today.year, m, cfg).jobs
-        if not jobs:
-            continue
-        per = {}
-        for j in jobs:
-            n, a = per.get(j.prop.name, (0, 0))
-            per[j.prop.name] = (n + 1, a + j.price)
-        amount = sum(a for _, a in per.values())
-        total_n, total_a = total_n + len(jobs), total_a + amount
-        state = "予定を含む" if (today.year, m) >= (today.year, today.month) else "実績"
-        lines.append(f"{m}月（{state}）：{len(jobs)}件 {ledger.yen(amount)}／"
-                     + "、".join(f"{k} {n}件 {ledger.yen(a)}" for k, (n, a) in per.items()))
-    lines.append(f"合計：{total_n}件 {ledger.yen(total_a)}（税の扱い：{cfg.tax_mode}）")
-    zero = [p.name for p in cfg.properties if not p.price]
-    if zero:
-        lines.append("単価が未入力（金額は0円で計算）：" + "、".join(zero))
-    first, last = today - timedelta(days=past_days), today + timedelta(days=future_days)
-    near = [e for e in events if first <= e["day"] <= last]
-    lines.append(f"予定の一覧（{first}〜{last}。年をまたぐ分は含まない。{len(near)}件）")
-    lines += [f"{e['day']} {str(e.get('title') or '')[:60]}" for e in sorted(near, key=lambda e: e["day"])[-max_events:]]
-    return "\n".join(lines)
-
-
 async def handle_menu(message: discord.Message) -> bool:
     if not _channel_ok(message):
         return False
     await open_menu(message)
     return True
-
-
-def _fetch_range(cfg, year: int, m1: int, m2: int) -> list[dict]:
-    """期間の予定をまとめて取る（同期関数）。iCal なら1回、そうでなければ月ごと。"""
-    if ical_configured():
-        import ical_source
-
-        last = calendar.monthrange(year, m2)[1]
-        found = ical_source.fetch(date(year, m1, 1), date(year, m2, last))
-        return [{k: e[k] for k in ("day", "title", "description")} for e in found]
-    out = []
-    for m in range(m1, m2 + 1):
-        out += fetch_month(cfg.calendar_ids, year, m)
-    return out
 
 
 async def summarize(message: discord.Message, intent: dict) -> bool:
@@ -149,7 +101,7 @@ async def summarize(message: discord.Message, intent: dict) -> bool:
 
     async with message.channel.typing():
         try:
-            events = await asyncio.to_thread(_fetch_range, cfg, year, m1, m2)
+            events = await asyncio.to_thread(summary.fetch_range, cfg, year, m1, m2)
         except IcalError as e:
             logger.warning(f"清掃集計: カレンダー取得に失敗: {e}")
             await message.channel.send(f"⚠️ {e}")
@@ -159,21 +111,10 @@ async def summarize(message: discord.Message, intent: dict) -> bool:
             await message.channel.send(f"⚠️ カレンダーを読めませんでした（{type(e).__name__}）。")
             return True
 
-    per_month, per_prop, unchecked, total_jobs = {}, {}, 0, 0
-    for m in range(m1, m2 + 1):
-        mj = ledger.build_jobs(events, year, m, cfg)
-        unchecked += len([s for s in mj.skipped if s.reason != "除外キーワード"])
-        for j in mj.jobs:
-            if j.prop not in wanted:
-                continue
-            total_jobs += 1
-            n, amt = per_month.get(m, (0, 0))
-            per_month[m] = (n + 1, amt + j.price)
-            n, amt = per_prop.get(j.prop.name, (0, 0))
-            per_prop[j.prop.name] = (n + 1, amt + j.price)
+    totals = summary.aggregate(events, cfg, year, m1, m2, wanted)
 
     period = f"{year}年{m1}月" if m1 == m2 else f"{year}年{m1}〜{m2}月"
-    if not total_jobs:
+    if not totals.count:
         lines = [f"{period}（{label}）は、対象の清掃の記録がありません。", "【考えられる原因】"]
         if not events:
             lines += await asyncio.to_thread(explain_empty, year, m2, today)
@@ -182,27 +123,27 @@ async def summarize(message: discord.Message, intent: dict) -> bool:
         await message.channel.send("\n".join(lines)[:1900])
         return True
 
-    amount = sum(a for _, a in per_prop.values())
-    base, tax, total = ledger.calc_tax(amount, cfg.tax_mode, cfg.tax_rate)
-    lines = [f"📊 **{period}の清掃**（{label}）", f"回数：**{total_jobs}回**"]
+    base, tax, total = ledger.calc_tax(totals.amount, cfg.tax_mode, cfg.tax_rate)
+    lines = [f"📊 **{period}の清掃**（{label}）", f"回数：**{totals.count}回**"]
     if cfg.tax_mode == "exclusive":
         lines.append(f"売上：**{ledger.yen(total)}**（税込。税抜 {ledger.yen(base)}）")
     elif cfg.tax_mode == "inclusive":
         lines.append(f"売上：**{ledger.yen(total)}**（税込。うち消費税 {ledger.yen(tax)}）")
     else:
         lines.append(f"売上：**{ledger.yen(total)}**")
-    lines.append("月別：" + " / ".join(f"{m}月 {n}回 {ledger.yen(a)}" for m, (n, a) in per_month.items()))
-    lines.append("物件別：" + " / ".join(f"{k} {n}回 {ledger.yen(a)}" for k, (n, a) in per_prop.items()))
-    zero = [p.name for p in wanted if p.price == 0 and p.name in per_prop]
+    lines.append("月別：" + summary.month_text(totals))
+    lines.append("物件別：" + " / ".join(f"{k} {n}回 {ledger.yen(a)}" for k, (n, a) in totals.per_prop.items()))
+    zero = [p.name for p in wanted if p.price == 0 and p.name in totals.per_prop]
     if zero:
         lines.append("⚠️ 単価が未入力の物件は、金額が0円で数えています：" + "、".join(zero))
-    if unchecked:
-        lines.append(f"⚠️ 物件名に一致せず数えなかった予定が{unchecked}件あります。")
+    if totals.unchecked:
+        lines.append(f"⚠️ 物件名に一致せず数えなかった予定が{totals.unchecked}件あります。")
     lines.append("※ ランドリー代・備品購入代は含みません。同じ予定は1回と数えます。")
 
     # 画像（確認用）とボタン（PDF・Excel）にする。作れなかったときは文章だけ送る
     try:
-        doc = _summary_document(cfg, today, year, m1, m2, label, per_month, per_prop, wanted, total, total_jobs)
+        doc = summary.document(cfg, today, year, m1, m2, label, totals, wanted,
+                               f"清掃集計_{year}年{m1}-{m2}月_{_safe(label)}")
         png = await asyncio.to_thread(render.to_png, doc)
     except Exception:
         logger.exception("清掃集計: 画像を作れませんでした")
@@ -214,28 +155,6 @@ async def summarize(message: discord.Message, intent: dict) -> bool:
     view = IssueView([doc], message.author.id)
     view.message = await message.channel.send(head, file=discord.File(io.BytesIO(png), filename="summary.png"), view=view)
     return True
-
-
-def _summary_document(cfg, today, year, m1, m2, label, per_month, per_prop, wanted, total, total_jobs) -> ledger.Document:
-    """集計を、明細書と同じ形の帳票にする。"""
-    price_of = {p.name: p.price for p in wanted}
-    rows = [[name, f"{n}", ledger.yen(price_of[name]) if price_of.get(name) else "－", ledger.yen(a)]
-            for name, (n, a) in per_prop.items()]
-    summary, grand = ledger._tax_summary(cfg, sum(a for _, a in per_prop.values()))
-    last = calendar.monthrange(year, m2)[1]
-    period = (date(year, m1, 1), date(year, m2, last))
-    notes = ["月別：" + " / ".join(f"{m}月 {n}回 {ledger.yen(a)}" for m, (n, a) in per_month.items()),
-             "ランドリー代・備品購入代は含みません。"]
-    client = cfg.client
-    return ledger.Document(
-        kind="statement", title="清掃の売上集計",
-        recipient=str(client.get("name", "")), recipient_suffix=str(client.get("suffix", "御中")),
-        issue_date=today, period=period, issuer=cfg.issuer,
-        lead=f"対象：{label}　作業 {total_jobs}件",
-        total_label="合計金額" + ("（税込）" if cfg.tax_mode != "none" else ""), total=grand,
-        columns=ledger.ITEM_COLUMNS, info=[("対象期間", ledger.period_text(period))],
-        rows=rows, summary=summary, notes=notes,
-        filename=f"清掃集計_{year}年{m1}-{m2}月_{_safe(label)}")
 
 
 async def handle(message: discord.Message, defer_unknown: bool = False) -> bool:
