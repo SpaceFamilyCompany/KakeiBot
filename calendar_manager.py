@@ -105,7 +105,7 @@ def add_event(calendar_id: str, title: str, start_dt: datetime,
 
     service = get_service()
     result = service.events().insert(calendarId=calendar_id, body=event).execute()
-    logger.info(f"🗓️ 予定追加: {title} {start_dt.strftime('%Y-%m-%d %H:%M')}")
+    logger.info(f"🗓️ 予定追加: {title} {start_dt.strftime('%Y-%m-%d' if all_day else '%Y-%m-%d %H:%M')}")
     return result
 
 

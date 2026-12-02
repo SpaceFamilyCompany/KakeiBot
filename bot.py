@@ -2021,6 +2021,10 @@ async def propose_action(message: discord.Message, intent: dict, now: datetime, 
     if (intent["intent"] == "schedule_add" and ical_source.is_configured()
             and not (calendar_ready(SHOP_CALENDAR_ID) or calendar_ready(PERSONAL_CALENDAR_ID))):
         note = "※ Botの中だけに登録します（Googleカレンダーには入りません）。\n"
+    if intent["intent"] == "schedule_add" and any(
+            s.get("date") == intent["date"] and s.get("title") == intent["title"]
+            for s in schedule_manager.load_schedules(schedule_dir(message.author.id), intent["year"], intent["month"])):
+        note += "⚠️ 同じ日に同じ名前の予定が、もう登録されています。増やさないときは「いいえ」。\n"
     pending_action[(message.author.id, message.channel.id)] = {
         "intent": intent, "summary": summary, "record": record, "at": now}
     await message.channel.send(
