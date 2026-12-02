@@ -33,6 +33,7 @@ import calendar_manager
 import books
 import ical_source
 import main_menu
+import reply_buttons
 import reception
 import schedule_manager
 import voice_input
@@ -128,6 +129,8 @@ def _calendar_id(env_name: str, config_key: str) -> str:
     """カレンダーIDを環境変数 → config.yml の順に探す。
     サービスアカウントの "primary" は利用者のカレンダーではないので、未設定として扱う。"""
     cal_id = (os.getenv(env_name) or str(CONFIG["calendar"][config_key])).strip()
+    if calendar_manager.uses_login():       # 本人のログインなら、"primary" はメインカレンダー
+        return cal_id or "primary"
     return "" if cal_id == "primary" else cal_id
 
 
@@ -1686,13 +1689,14 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
             else:
                 try:
                     start_time = draft.get("start_time") or "09:00"
+                    all_day    = not draft.get("start_time")
                     end_time   = draft.get("end_time")
                     start_dt = datetime.fromisoformat(f"{draft['date']}T{start_time}:00")
                     end_dt   = datetime.fromisoformat(f"{draft['date']}T{end_time}:00") if end_time else None
                     event = await run_calendar(
                         calendar_manager.add_event,
                         calendar_id=cal_id, title=draft["title"],
-                        start_dt=start_dt, end_dt=end_dt,
+                        start_dt=start_dt, end_dt=end_dt, all_day=all_day,
                         description=draft.get("memo", ""),
                         reminder_minutes=draft.get("reminder_minutes", REMINDER_MINUTES),
                     )
@@ -2014,7 +2018,8 @@ async def propose_action(message: discord.Message, intent: dict, now: datetime, 
         await message.channel.send(f"❓ {e}")
         return
     note = ""
-    if intent["intent"] == "schedule_add" and ical_source.is_configured():
+    if (intent["intent"] == "schedule_add" and ical_source.is_configured()
+            and not (calendar_ready(SHOP_CALENDAR_ID) or calendar_ready(PERSONAL_CALENDAR_ID))):
         note = "※ Botの中だけに登録します（Googleカレンダーには入りません）。\n"
     pending_action[(message.author.id, message.channel.id)] = {
         "intent": intent, "summary": summary, "record": record, "at": now}
@@ -2247,7 +2252,17 @@ async def _menu_schedule_week(channel, user):
     today = datetime.now().date()
     until = today + timedelta(days=7)
     lines = ["🗓️ **今週（7日間）の予定**"]
-    if ical_source.is_configured():
+    google_ids = [c for c in dict.fromkeys((SHOP_CALENDAR_ID, PERSONAL_CALENDAR_ID)) if calendar_ready(c)]
+    if google_ids:
+        try:
+            events = []
+            for cal_id in google_ids:
+                events += await run_calendar(calendar_manager.get_events, cal_id, 7)
+            lines += [calendar_manager.format_event(e) for e in events[:30]] or ["カレンダーの予定はありません。"]
+        except Exception as e:
+            logger.warning(f"カレンダー取得に失敗: {type(e).__name__}")
+            await channel.send("⚠️ Googleカレンダーを読めませんでした。")
+    elif ical_source.is_configured():
         try:
             events = await asyncio.to_thread(ical_source.fetch, today, until)
         except ical_source.IcalError as e:
@@ -2403,6 +2418,7 @@ async def open_main_menu(channel, user):
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
+    reply_buttons.begin(message)
 
     # ボイスメッセージ（「はい」のあとは、文字で送ったときと同じ処理に進む）
     if await handle_voice(message):
@@ -3416,6 +3432,9 @@ async def on_message(message: discord.Message):
 
     # unknown：家計簿と無関係なメッセージはスルー
     await bot.process_commands(message)
+
+
+reply_buttons.install(on_message)
 
 
 @bot.event

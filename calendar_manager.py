@@ -2,12 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 Google Calendar 管理モジュール
-サービスアカウント方式（Railway対応）
+サービスアカウントがあればそれを使う。無ければ、Googleログイン（token.pickle）で読み書きする。
 """
 
 import os
 import json
 import logging
+import pickle
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger("kakeibo")
@@ -21,8 +23,28 @@ JST = timezone(timedelta(hours=9))
 _service = None
 
 
+# テストでは KAKEIBO_TOKEN_PATH で、本物のログイン情報を使わないようにする
+TOKEN_PATH = Path(os.getenv("KAKEIBO_TOKEN_PATH") or Path(__file__).resolve().parent / "token.pickle")
+WRITE_SCOPES = {"https://www.googleapis.com/auth/calendar",
+                "https://www.googleapis.com/auth/calendar.events"}
+
+
+def _login_credentials():
+    """予定を書き込めるGoogleログイン。無ければ None。"""
+    try:
+        with open(TOKEN_PATH, "rb") as f:
+            creds = pickle.load(f)
+        return creds if WRITE_SCOPES & set(creds.scopes or []) else None
+    except Exception:
+        return None
+
+
+def uses_login() -> bool:
+    return not GOOGLE_SA_JSON and _login_credentials() is not None
+
+
 def _available() -> bool:
-    return bool(GOOGLE_SA_JSON)
+    return bool(GOOGLE_SA_JSON) or uses_login()
 
 
 def is_available() -> bool:
@@ -35,9 +57,12 @@ def get_service():
     if _service:
         return _service
     if not _available():
-        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON が未設定です")
-    from google.oauth2 import service_account
+        raise RuntimeError("Googleカレンダーが未設定です")
     from googleapiclient.discovery import build
+    if not GOOGLE_SA_JSON:
+        _service = build("calendar", "v3", credentials=_login_credentials(), cache_discovery=False)
+        return _service
+    from google.oauth2 import service_account
     sa = json.loads(GOOGLE_SA_JSON)
     creds = service_account.Credentials.from_service_account_info(
         sa, scopes=["https://www.googleapis.com/auth/calendar"]
@@ -48,7 +73,7 @@ def get_service():
 
 def add_event(calendar_id: str, title: str, start_dt: datetime,
               end_dt: datetime = None, description: str = "",
-              reminder_minutes: int = 30) -> dict:
+              reminder_minutes: int = 30, all_day: bool = False) -> dict:
     """予定を追加する"""
     if not _available():
         raise RuntimeError("カレンダー未設定")
@@ -72,6 +97,11 @@ def add_event(calendar_id: str, title: str, start_dt: datetime,
             "overrides": [{"method": "popup", "minutes": reminder_minutes}]
         },
     }
+
+    if all_day:                     # 終わりの日は含まない
+        day = start_dt.date()
+        event["start"] = {"date": day.isoformat()}
+        event["end"]   = {"date": (day + timedelta(days=1)).isoformat()}
 
     service = get_service()
     result = service.events().insert(calendarId=calendar_id, body=event).execute()
