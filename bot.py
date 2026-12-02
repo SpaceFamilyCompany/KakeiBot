@@ -329,7 +329,7 @@ def describe_choice(action: str, intent: dict) -> str:
     return f"（{action} を選んだ" + (f"：{detail}" if detail else "") + "）"
 
 
-async def send_long(channel, text: str, limit: int = 1900):
+async def send_long(channel, text: str, limit: int = 1900, view=None):
     """Discordの1通の上限（2,000字）を超えないように、行の区切りで分けて送る。"""
     while text:
         if len(text) <= limit:
@@ -338,7 +338,8 @@ async def send_long(channel, text: str, limit: int = 1900):
             cut = text.rfind("\n", 0, limit)
             cut = cut if cut > limit // 2 else limit
             part, text = text[:cut], text[cut:].lstrip("\n")
-        await channel.send(part, allowed_mentions=discord.AllowedMentions.none())
+        extra = {} if text or view is None else {"view": view}  # ボタンは最後の1通にだけ付ける
+        await channel.send(part, allowed_mentions=discord.AllowedMentions.none(), **extra)
 
 
 ACCOUNTING_SYSTEM = """あなたは日本の税務・経理の専門AIアシスタントです。
@@ -2224,7 +2225,7 @@ HELP_TEXT = (
     "✏️ **予定の修正・削除** → 登録メッセージに返信して「場所を変更」「消して」"
 )
 
-MENU_TRIGGERS = ("メニュー", "menu", "ホーム")
+MENU_TRIGGERS = ("メニュー", "menu", "ホーム", "戻る", "もどる")
 
 
 async def _menu_summary(channel, user, months_ago: int):
@@ -2240,12 +2241,12 @@ async def _menu_summary(channel, user, months_ago: int):
 
 async def _menu_manual(channel, user):
     pending_manual[user.id] = {"receipt_bytes": None, "receipt_ext": None, "sent_at": datetime.now()}
-    await channel.send("✍️ 手入力します。店名と金額を送ってください（例：コンビニ 500円）。やめるときは「中止」。")
+    await channel.send("✍️ 手入力します。店名と金額を送ってください（例：コンビニ 500円）。やめるときは「中止」。", view=back_view(user.id))
 
 
 async def _menu_schedule_add(channel, user):
     pending_schedule[user.id] = {"current_step": "title", "draft": {}, "at": datetime.now()}
-    await channel.send("📅 **予定を登録します！**\n\n📝 タイトルを入力してください：\n（「中止」でいつでもやめられます）")
+    await channel.send("📅 **予定を登録します！**\n\n📝 タイトルを入力してください：\n（「中止」でいつでもやめられます）", view=back_view(user.id))
 
 
 async def _menu_schedule_week(channel, user):
@@ -2273,7 +2274,7 @@ async def _menu_schedule_week(channel, user):
 async def _menu_profile(channel, user):
     onboarding_state[user.id] = {"step": 1}
     await channel.send("⚙️ **事業プロフィールを設定します。**\n\n**Q1. 事業の種類を教えてください。**\n"
-                       "例：清掃業 / 個人事業主 / 飲食店\n\n「スキップ」で省略")
+                       "例：清掃業 / 個人事業主 / 飲食店\n\n「スキップ」で省略", view=back_view(user.id))
 
 
 async def _menu_help(channel, user):
@@ -2300,6 +2301,25 @@ async def _menu_properties(channel, user):
 async def _menu_document(channel, user, text: str):
     if not (seisou and await seisou.handle(_as_message(channel, user, text))):
         await channel.send("❓ このチャンネルでは、清掃の書類を作れません。")
+
+
+def reset_modes(user_id: int, channel_id: int):
+    """経理モードや入力の途中、確認待ちを、すべてやめる。"""
+    for state in (accounting_mode, pending_manual, pending_schedule, pending_schedule_edit, onboarding_state,
+                  pending_confirm, pending_date, pending_delete, pending_duplicate, pending_reply_edit):
+        state.pop(user_id, None)
+    for state in (pending_action, pending_voice, recent_talk):
+        state.pop((user_id, channel_id), None)
+
+
+async def _back_to_menu(channel, user):
+    reset_modes(user.id, channel.id)
+    await channel.send("✅ 入力中の操作をやめて、ふだんのモードに戻りました。")
+    await open_main_menu(channel, user)
+
+
+def back_view(user_id: int):
+    return main_menu.BackView(user_id, _back_to_menu)
 
 
 async def open_main_menu(channel, user):
@@ -2355,6 +2375,7 @@ async def on_message(message: discord.Message):
 
     # ボタンのメニュー
     if text_raw.lower() in MENU_TRIGGERS and is_allowed_channel(message.channel.id):
+        reset_modes(user_id, message.channel.id)
         await open_main_menu(message.channel, message.author)
         return
 
@@ -2443,7 +2464,7 @@ async def on_message(message: discord.Message):
                 "税務・経理に関する質問をどうぞ。\n"
                 "例：「接待交際費の上限は？」「インボイス登録すべき？」「家事按分の計算方法」\n\n"
                 "💡 簡単な質問はHaiku、専門的な質問はSonnetが自動で回答します。\n"
-                "「終了」で家計簿モードに戻ります。"
+                "「終了」で家計簿モードに戻ります。", view=back_view(user_id)
             )
         return
 
@@ -2456,7 +2477,8 @@ async def on_message(message: discord.Message):
         await send_long(
             message.channel,
             f"📊 **経理AIの回答** （{model_used}）\n\n{answer}\n\n"
-            f"*⚠️ 重要な判断は税理士にご確認ください。*"
+            f"*⚠️ 重要な判断は税理士にご確認ください。*",
+            view=back_view(user_id)
         )
         return
 
@@ -2483,7 +2505,7 @@ async def on_message(message: discord.Message):
             state["step"] = 2
             onboarding_state[user_id] = state
             await message.channel.send(
-                "**Q2. 主な仕事経費を教えてください。**\n例：PC機材・交通費・外食（接待）・書籍など\n「スキップ」で省略"
+                "**Q2. 主な仕事経費を教えてください。**\n例：PC機材・交通費・外食（接待）・書籍など\n「スキップ」で省略", view=back_view(user_id)
             )
             return
 
@@ -2492,7 +2514,7 @@ async def on_message(message: discord.Message):
             state["step"] = 3
             onboarding_state[user_id] = state
             await message.channel.send(
-                "**Q3. 自宅兼仕事場ですか？**\n「はい」→ 光熱費・家賃を按分対象にします\n「いいえ」→ 按分なし"
+                "**Q3. 自宅兼仕事場ですか？**\n「はい」→ 光熱費・家賃を按分対象にします\n「いいえ」→ 按分なし", view=back_view(user_id)
             )
             return
 
@@ -2690,7 +2712,7 @@ async def on_message(message: discord.Message):
         if not parsed:
             await message.channel.send(
                 "❓ 金額が読み取れませんでした。\n"
-                "例：「ジュース160円」「昨日スーパーで3200円」\n「キャンセル」で中止"
+                "例：「ジュース160円」「昨日スーパーで3200円」\n「キャンセル」で中止", view=back_view(user_id)
             )
             pending_manual[user_id] = state
             return
@@ -2910,7 +2932,7 @@ async def on_message(message: discord.Message):
                                            "receipt_ext": attachment.filename, "sent_at": now}
                 await message.channel.send(
                     "❌ 読み取りに失敗しました。手入力で登録できます。\n\n"
-                    "書式：`月/日 店名 金額 カテゴリ`\n例：`4/20 薬局 1200 医療費`\n「キャンセル」で中止"
+                    "書式：`月/日 店名 金額 カテゴリ`\n例：`4/20 薬局 1200 医療費`\n「キャンセル」で中止", view=back_view(user_id)
                 )
                 return
 
@@ -3063,7 +3085,7 @@ async def on_message(message: discord.Message):
         await message.channel.send(
             "📊 **経理モードに入りました。**\n\n"
             "税務・経理に関する質問をどうぞ。\n"
-            "「終了」で家計簿モードに戻ります。"
+            "「終了」で家計簿モードに戻ります。", view=back_view(user_id)
         )
         return
 
@@ -3073,7 +3095,7 @@ async def on_message(message: discord.Message):
             "⚙️ **事業プロフィールを設定します。**\n\n"
             "**Q1. 事業の種類を教えてください。**\n"
             "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
-            "「スキップ」で省略"
+            "「スキップ」で省略", view=back_view(user_id)
         )
         return
 
@@ -3082,7 +3104,7 @@ async def on_message(message: discord.Message):
         await message.channel.send(
             "📅 **予定を登録します！**\n\n"
             "📝 タイトルを入力してください：\n例：仕込み、打ち合わせ、定休日\n\n"
-            "（「中止」でいつでもやめられます）"
+            "（「中止」でいつでもやめられます）", view=back_view(user_id)
         )
         return
 
@@ -3093,7 +3115,7 @@ async def on_message(message: discord.Message):
             "例：「ジュース160円」\n"
             "　　「昨日スーパーで3200円」\n"
             "　　「5/15 ランチ代 1800円 仕事」\n\n"
-            "「キャンセル」で中止"
+            "「キャンセル」で中止", view=back_view(user_id)
         )
         return
 
@@ -3107,7 +3129,7 @@ async def on_message(message: discord.Message):
             "👋 はじめまして！まず簡単な初期設定をさせてください（3問だけ）。\n\n"
             "**Q1. 事業の種類を教えてください。**\n"
             "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
-            "「スキップ」で省略"
+            "「スキップ」で省略", view=back_view(user_id)
         )
         return
 
@@ -3220,7 +3242,7 @@ async def on_message(message: discord.Message):
             "例：「ジュース160円」\n"
             "　　「昨日スーパーで3200円」\n"
             "　　「5/15 ランチ代 1800円 仕事」\n\n"
-            "「キャンセル」で中止"
+            "「キャンセル」で中止", view=back_view(user_id)
         )
         return
 

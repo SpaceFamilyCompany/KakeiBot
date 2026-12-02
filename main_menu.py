@@ -83,6 +83,19 @@ class MainMenu(_Owned):
                 self.add_item(_Button(key, label, style, row))
 
 
+class BackView(_Owned):
+    """入力や経理モードの途中に出す「メニューに戻る」ボタン。"""
+
+    def __init__(self, owner_id: int, back):
+        super().__init__(owner_id)
+        self.back = back
+
+    @discord.ui.button(label="メニューに戻る", emoji="🏠", style=discord.ButtonStyle.secondary)
+    async def go_back(self, interaction: discord.Interaction, button: discord.ui.Button):
+        logger.info(f"🔘 メニューに戻る user={interaction.user.id}")
+        await _run(interaction, self.back)
+
+
 class _Choice(discord.ui.Select):
     def __init__(self, placeholder: str, options: list, row: int):
         super().__init__(placeholder=placeholder, row=row,
