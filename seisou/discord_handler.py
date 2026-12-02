@@ -29,11 +29,13 @@ from ical_source import is_configured as ical_configured
 from . import config as cfgmod
 from . import ledger, render
 from .calendar_source import fetch_month
+from .menu import open_menu
 
 logger = logging.getLogger("kakeibo")
 JST = timezone(timedelta(hours=9))
 
 HELP_WORDS = {"清掃ヘルプ", "明細ヘルプ", "清掃help"}
+MENU_WORDS = {"設定メニュー", "物件設定", "物件の設定", "物件メニュー", "単価設定"}
 
 HELP = (
     "🧹 **清掃の帳票**（月を省くと先月分）\n"
@@ -48,7 +50,8 @@ HELP = (
     "```\n"
     "「支払・賃金・給与・報酬・委託」が入っていれば支払明細書、なければ親会社向けの明細書です。\n"
     "月は「先月」「今月」「11月」「2026年11月」「2026/11」で指定できます。\n"
-    "確認用の画像が出たら、ボタンで PDF か Excel を受け取ってください。"
+    "確認用の画像が出たら、ボタンで PDF か Excel を受け取ってください。\n"
+    "物件の追加・金額の変更・削除は「物件設定」と送ってください。"
 )
 
 MAX_FILES = 10  # Discord で1回に添付できるファイル数
@@ -58,6 +61,13 @@ def _channel_ok(message: discord.Message) -> bool:
     allowed = os.getenv("SEISOU_CHANNEL_ID") or os.getenv("KAKEIBO_CHANNEL_ID") or ""
     ids = {int(x) for x in allowed.replace(" ", "").split(",") if x.isdigit()}
     return not ids or message.channel.id in ids
+
+
+async def handle_menu(message: discord.Message) -> bool:
+    if not _channel_ok(message):
+        return False
+    await open_menu(message)
+    return True
 
 
 def _fetch_range(cfg, year: int, m1: int, m2: int) -> list[dict]:
@@ -201,6 +211,11 @@ async def handle(message: discord.Message, defer_unknown: bool = False) -> bool:
         if not _channel_ok(message):
             return False
         await message.channel.send(HELP)
+        return True
+    if text in MENU_WORDS:
+        if not _channel_ok(message):
+            return False
+        await open_menu(message)
         return True
     if ("明細" not in text and "請求書" not in text) or not _channel_ok(message):
         return False

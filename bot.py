@@ -2992,6 +2992,11 @@ async def on_message(message: discord.Message):
         return
 
     # 民泊清掃の帳票（作るだけで、記録は変えない）
+    if action == "cleaning" and intent["document"] == "物件設定":
+        if not (seisou and await seisou.handle_menu(message)):
+            await message.channel.send("❓ このチャンネルでは、物件設定を開けません。")
+        return
+
     if action == "cleaning" and (intent["document"] == "集計" or intent["month_to"] != intent["month"]):
         if not (seisou and await seisou.summarize(message, intent)):
             await message.channel.send("❓ 集計できませんでした。「今年の売り上げ」のように送ってください。")
