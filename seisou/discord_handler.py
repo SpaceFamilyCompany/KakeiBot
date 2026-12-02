@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import io
 import logging
 import os
@@ -61,8 +62,6 @@ def _channel_ok(message: discord.Message) -> bool:
 
 def _fetch_range(cfg, year: int, m1: int, m2: int) -> list[dict]:
     """期間の予定をまとめて取る（同期関数）。iCal なら1回、そうでなければ月ごと。"""
-    import calendar
-
     if ical_configured():
         import ical_source
 
@@ -155,8 +154,43 @@ async def summarize(message: discord.Message, intent: dict) -> bool:
     if unchecked:
         lines.append(f"⚠️ 物件名に一致せず数えなかった予定が{unchecked}件あります。")
     lines.append("※ ランドリー代・備品購入代は含みません。同じ予定は1回と数えます。")
-    await message.channel.send("\n".join(lines)[:1900])
+
+    # 画像（確認用）とボタン（PDF・Excel）にする。作れなかったときは文章だけ送る
+    try:
+        doc = _summary_document(cfg, today, year, m1, m2, label, per_month, per_prop, wanted, total, total_jobs)
+        png = await asyncio.to_thread(render.to_png, doc)
+    except Exception:
+        logger.exception("清掃集計: 画像を作れませんでした")
+        await message.channel.send("\n".join(lines)[:1900])
+        return True
+    head = f"📊 **{period}の清掃の集計**（{label}）の確認用画像です\n内容がよければ、下のボタンでファイルを受け取ってください。"
+    if zero:
+        head += "\n⚠️ 単価が未入力の物件は、金額が0円です：" + "、".join(zero)
+    view = IssueView([doc], message.author.id)
+    view.message = await message.channel.send(head, file=discord.File(io.BytesIO(png), filename="summary.png"), view=view)
     return True
+
+
+def _summary_document(cfg, today, year, m1, m2, label, per_month, per_prop, wanted, total, total_jobs) -> ledger.Document:
+    """集計を、明細書と同じ形の帳票にする。"""
+    price_of = {p.name: p.price for p in wanted}
+    rows = [[name, f"{n}", ledger.yen(price_of[name]) if price_of.get(name) else "－", ledger.yen(a)]
+            for name, (n, a) in per_prop.items()]
+    summary, grand = ledger._tax_summary(cfg, sum(a for _, a in per_prop.values()))
+    last = calendar.monthrange(year, m2)[1]
+    period = (date(year, m1, 1), date(year, m2, last))
+    notes = ["月別：" + " / ".join(f"{m}月 {n}回 {ledger.yen(a)}" for m, (n, a) in per_month.items()),
+             "ランドリー代・備品購入代は含みません。"]
+    client = cfg.client
+    return ledger.Document(
+        kind="statement", title="清掃の売上集計",
+        recipient=str(client.get("name", "")), recipient_suffix=str(client.get("suffix", "御中")),
+        issue_date=today, period=period, issuer=cfg.issuer,
+        lead=f"対象：{label}　作業 {total_jobs}件",
+        total_label="合計金額" + ("（税込）" if cfg.tax_mode != "none" else ""), total=grand,
+        columns=ledger.ITEM_COLUMNS, info=[("対象期間", ledger.period_text(period))],
+        rows=rows, summary=summary, notes=notes,
+        filename=f"清掃集計_{year}年{m1}-{m2}月_{_safe(label)}")
 
 
 async def handle(message: discord.Message, defer_unknown: bool = False) -> bool:

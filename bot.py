@@ -320,6 +320,13 @@ def _log_replies():
 _log_replies()
 
 
+def describe_choice(action: str, intent: dict) -> str:
+    """選んだ機能と、期間・対象などの中身を、短い文にする（次の受付AIが「さっきと同じ期間で」を読み取れるように）。"""
+    skip = {"intent", "text", "kind"}
+    detail = "、".join(f"{k}={v}" for k, v in intent.items() if k not in skip and v not in ("", None))
+    return f"（{action} を選んだ" + (f"：{detail}" if detail else "") + "）"
+
+
 async def send_long(channel, text: str, limit: int = 1900):
     """Discordの1通の上限（2,000字）を超えないように、行の区切りで分けて送る。"""
     while text:
@@ -2960,7 +2967,7 @@ async def on_message(message: discord.Message):
             await message.channel.send(f"⚠️ {e}")
             return
     action   = intent.get("intent", "unknown")
-    recent.append((text[:300], intent["text"][:300] if action == "reply" else f"（{action} を選んだ）"))
+    recent.append((text[:300], intent["text"][:300] if action == "reply" else describe_choice(action, intent)))
     logger.info(f"🤖 intent={action} user={user_id} text={text[:40]}")
 
     # 会話・聞き返し
