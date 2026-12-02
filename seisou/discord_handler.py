@@ -36,7 +36,8 @@ logger = logging.getLogger("kakeibo")
 JST = timezone(timedelta(hours=9))
 
 HELP_WORDS = {"清掃ヘルプ", "明細ヘルプ", "清掃help"}
-MENU_WORDS = {"設定メニュー", "物件設定", "物件の設定", "物件メニュー", "単価設定"}
+MENU_WORDS = {"設定メニュー", "物件設定", "物件の設定", "物件メニュー", "単価設定",
+              "会社情報", "会社情報の設定", "請求先", "請求先の設定"}
 
 HELP = (
     "🧹 **清掃の帳票**（月を省くと先月分）\n"

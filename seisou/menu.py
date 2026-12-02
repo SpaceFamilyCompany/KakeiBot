@@ -20,7 +20,7 @@ def listing() -> str:
         price = f"¥{p.price:,}" if p.price else "未入力"
         wage = f"¥{p.wage:,}" if p.wage else "未入力"
         lines.append(f"・{p.name}：単価 {price} / 支払額 {wage}{alias}")
-    lines.append("下のボタンで、追加・変更・削除ができます。")
+    lines.append("下のボタンで、物件の追加・変更・削除と、会社情報・請求先の入力ができます。")
     return "\n".join(lines)[:1900]
 
 
@@ -77,6 +77,33 @@ class PropertyModal(discord.ui.Modal):
                 self.prop.name, self.price.value, self.wage.value, self.aliases.value))
 
 
+class InfoModal(discord.ui.Modal):
+    """会社情報（issuer）と請求先（client）の入力欄。今の値は、入力欄の中にだけ出る。"""
+
+    def __init__(self, section: str):
+        super().__init__(title=editor.INFO_TITLES[section])
+        self.section = section
+        current = editor.read_info(section)
+        self.inputs = {}
+        for key, label in editor.INFO_FIELDS[section]:
+            self.inputs[key] = discord.ui.TextInput(label=label, required=False, max_length=200,
+                                                    default=current[key][:200] or None)
+            self.add_item(self.inputs[key])
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _apply(interaction, lambda: editor.update_info(
+            self.section, {k: i.value for k, i in self.inputs.items()}))
+
+
+async def _open_info(interaction: discord.Interaction, section: str) -> None:
+    try:
+        modal = InfoModal(section)
+    except cfgmod.ConfigError as e:
+        await interaction.response.send_message(f"⚠️ {e}")
+        return
+    await interaction.response.send_modal(modal)
+
+
 class _Picker(discord.ui.Select):
     def __init__(self, action: str):
         self.action = action
@@ -131,6 +158,14 @@ class PropertyMenu(_Owned):
     @discord.ui.button(label="物件を削除", style=discord.ButtonStyle.danger)
     async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message("削除する物件：", view=_PickView(self.owner_id, "delete"))
+
+    @discord.ui.button(label="会社情報", style=discord.ButtonStyle.primary, row=1)
+    async def issuer(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _open_info(interaction, "issuer")
+
+    @discord.ui.button(label="請求先", style=discord.ButtonStyle.primary, row=1)
+    async def client(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _open_info(interaction, "client")
 
     @discord.ui.button(label="一覧を更新", style=discord.ButtonStyle.secondary)
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):

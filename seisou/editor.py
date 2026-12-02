@@ -116,3 +116,35 @@ def delete_property(name: str) -> str:
             del groups[g]
     _write(raw)
     return f"🗑️ 物件「{name}」を削除しました。"
+
+
+# 帳票に載せる情報：(キー, 入力欄の名前)。Discord の入力欄は5つまで
+INFO_FIELDS = {
+    "issuer": [("name", "会社名・屋号"), ("address", "住所"), ("tel", "電話番号"),
+               ("registration_number", "インボイス登録番号"), ("bank", "振込先（銀行・支店・口座・名義）")],
+    "client": [("name", "請求先の名前"), ("suffix", "敬称（御中・様）"),
+               ("payment_due", "支払期限"), ("invoice_prefix", "請求書番号の頭の文字")],
+}
+INFO_TITLES = {"issuer": "会社情報", "client": "請求先"}
+
+
+def read_info(section: str) -> dict:
+    current = _read().get(section) or {}
+    return {key: str(current.get(key) or "") for key, _ in INFO_FIELDS[section]}
+
+
+def update_info(section: str, values: dict) -> str:
+    """返す文には、変えた項目の名前だけを入れる（口座番号などを、チャットとログに出さない）。"""
+    raw = _read()
+    current = dict(raw.get(section) or {})
+    changed = []
+    for key, label in INFO_FIELDS[section]:
+        value = str(values.get(key, "")).strip()
+        if value != str(current.get(key) or ""):
+            current[key] = value
+            changed.append(label)
+    if not changed:
+        return f"ℹ️ {INFO_TITLES[section]}は、変わっていません。"
+    raw[section] = current
+    _write(raw)
+    return f"✅ {INFO_TITLES[section]}を変更しました：{'、'.join(changed)}"

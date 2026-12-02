@@ -22,7 +22,7 @@ BUTTONS = [
     ("manual", "手入力", discord.ButtonStyle.secondary, 0),
     ("cleaning_docs", "清掃の書類", discord.ButtonStyle.success, 1),
     ("cleaning_year", "今年の清掃の売上", discord.ButtonStyle.success, 1),
-    ("properties", "物件の設定", discord.ButtonStyle.success, 1),
+    ("properties", "物件・会社の設定", discord.ButtonStyle.success, 1),
     ("schedule_week", "今週の予定", discord.ButtonStyle.secondary, 2),
     ("schedule_add", "予定を登録", discord.ButtonStyle.secondary, 2),
     ("accounting", "経理AIに相談", discord.ButtonStyle.primary, 3),
