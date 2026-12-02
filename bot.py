@@ -7,6 +7,7 @@
 import os
 import re
 import asyncio
+from types import SimpleNamespace
 import json
 import shutil
 import base64
@@ -30,6 +31,7 @@ load_dotenv()
 
 import calendar_manager
 import ical_source
+import main_menu
 import reception
 import schedule_manager
 import voice_input
@@ -2172,6 +2174,128 @@ async def handle_voice(message: discord.Message) -> bool:
     return False  # それ以外は、文字での言い直しとして処理する
 
 
+HELP_TEXT = (
+    "📖 **家計簿Botの使い方**\n\n"
+    "🔘 **ボタンで操作** → 「メニュー」と送る\n"
+    "🧹 **清掃** → 「10月の請求書」「今年の売り上げ」「物件設定」\n"
+    "📸 **レシート記録** → 画像を送るだけ\n"
+    "🎤 **声で頼む** → ボイスメッセージを送り、聞き取った内容を確認して「はい」\n"
+    "💰 **収入記録** → 「給料15万入った」「収入5000円 副業」\n"
+    "📊 **収支確認** → 「今月見せて」「先月の明細」「3月の収支」\n"
+    "📂 **カテゴリ別** → 「今月の食費いくら？」「先月の交通費教えて」\n"
+    "✏️ **修正** → 記録後に「備考に領収書ありって入れて」「金額800円に直して」\n"
+    "🗑️ **削除** → 「消して」「取り消し」\n"
+    "✍️ **手入力** → 「手入力」または写真失敗時に自動移行\n"
+    "📋 **確定申告** → 「まとめて」「確定申告用ファイル作って」\n"
+    "⚙️ **初期設定** → 「設定」で事業内容を再設定\n"
+    "🔄 **定期費用** → 「毎月1日に家賃8万円」\n"
+    "💰 **予算設定** → 「食費の予算3万円」\n"
+    "🔍 **検索** → 「セブンの記録」「5000円以上の支出」\n"
+    "📊 **経理モード** → 「経理モード」で税務・経理AIに切り替え\n"
+    "📅 **予定登録** → 「12/2の10時から打ち合わせを入れて」（順番に入力するなら「予定登録」）\n"
+    "💬 **ふだんの言葉で頼めます。** 記録や変更は、内容を見て「はい」と答えるまで実行しません\n"
+    "📅 **予定確認** → 「今週の予定見せて」\n"
+    "✏️ **予定の修正・削除** → 登録メッセージに返信して「場所を変更」「消して」"
+)
+
+MENU_TRIGGERS = ("メニュー", "menu", "ホーム")
+
+
+async def _menu_summary(channel, user, months_ago: int):
+    now = datetime.now()
+    index = now.year * 12 + now.month - 1 - months_ago
+    year, month = index // 12, index % 12 + 1
+    records = load_records(year, month, user.id)
+    if not records:
+        await channel.send(f"📭 {year}年{month}月の記録はまだありません。\n" + months_with_records_text(user.id))
+        return
+    await channel.send(build_summary(year, month, records))
+
+
+async def _menu_manual(channel, user):
+    pending_manual[user.id] = {"receipt_bytes": None, "receipt_ext": None, "sent_at": datetime.now()}
+    await channel.send("✍️ 手入力します。店名と金額を送ってください（例：コンビニ 500円）。やめるときは「中止」。")
+
+
+async def _menu_schedule_add(channel, user):
+    pending_schedule[user.id] = {"current_step": "title", "draft": {}, "at": datetime.now()}
+    await channel.send("📅 **予定を登録します！**\n\n📝 タイトルを入力してください：\n（「中止」でいつでもやめられます）")
+
+
+async def _menu_schedule_week(channel, user):
+    today = datetime.now().date()
+    until = today + timedelta(days=7)
+    lines = ["🗓️ **今週（7日間）の予定**"]
+    if ical_source.is_configured():
+        try:
+            events = await asyncio.to_thread(ical_source.fetch, today, until)
+        except ical_source.IcalError as e:
+            await channel.send(f"⚠️ {e}")
+            events = []
+        lines += [ical_source.format_line(e) for e in events[:30]] or ["カレンダーの予定はありません。"]
+    items = []
+    for year, month in sorted({(today.year, today.month), (until.year, until.month)}):
+        items += schedule_manager.load_schedules(schedule_dir(user.id), year, month)
+    items = sorted((i for i in items if str(today) <= i.get("date", "") <= str(until)),
+                   key=lambda i: (i["date"], i.get("start_time") or ""))
+    if items:
+        lines.append("**Botに登録した予定**")
+        lines += [schedule_manager.format_schedule_line(i) for i in items[:20]]
+    await channel.send("\n".join(lines)[:1900])
+
+
+async def _menu_profile(channel, user):
+    onboarding_state[user.id] = {"step": 1}
+    await channel.send("⚙️ **事業プロフィールを設定します。**\n\n**Q1. 事業の種類を教えてください。**\n"
+                       "例：清掃業 / 個人事業主 / 飲食店\n\n「スキップ」で省略")
+
+
+async def _menu_help(channel, user):
+    await channel.send(HELP_TEXT)
+
+
+def _as_message(channel, user, content: str = ""):
+    """seisou の処理が読む形（channel・author・content）にする。"""
+    return SimpleNamespace(channel=channel, author=user, content=content, attachments=[], reference=None)
+
+
+async def _menu_cleaning_year(channel, user):
+    now = datetime.now()
+    intent = {"year": now.year, "month": 1, "month_to": now.month, "target": "", "document": "集計"}
+    if not (seisou and await seisou.summarize(_as_message(channel, user), intent)):
+        await channel.send("❓ このチャンネルでは、清掃の集計を作れません。")
+
+
+async def _menu_properties(channel, user):
+    if not (seisou and await seisou.handle_menu(_as_message(channel, user))):
+        await channel.send("❓ このチャンネルでは、物件の設定を開けません。")
+
+
+async def _menu_document(channel, user, text: str):
+    if not (seisou and await seisou.handle(_as_message(channel, user, text))):
+        await channel.send("❓ このチャンネルでは、清掃の書類を作れません。")
+
+
+async def open_main_menu(channel, user):
+    actions = {
+        "summary_this": lambda c, u: _menu_summary(c, u, 0),
+        "summary_last": lambda c, u: _menu_summary(c, u, 1),
+        "manual": _menu_manual,
+        "schedule_week": _menu_schedule_week,
+        "schedule_add": _menu_schedule_add,
+        "profile": _menu_profile,
+        "help": _menu_help,
+    }
+    if seisou:
+        actions["cleaning_year"] = _menu_cleaning_year
+        actions["properties"] = _menu_properties
+    view = main_menu.MainMenu(user.id, actions, _menu_document)
+    if not seisou:
+        for item in [i for i in view.children if getattr(i, "key", "") == "cleaning_docs"]:
+            view.remove_item(item)
+    await channel.send(main_menu.TITLE, view=view)
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
@@ -2202,6 +2326,11 @@ async def on_message(message: discord.Message):
             return
         if not fresh:
             previous = None
+
+    # ボタンのメニュー
+    if text_raw.lower() in MENU_TRIGGERS and is_allowed_channel(message.channel.id):
+        await open_main_menu(message.channel, message.author)
+        return
 
     # 航海日誌処理（Notionメモ自動保存）
     if nisshi and await nisshi.handle(message):
@@ -3190,27 +3319,8 @@ async def on_message(message: discord.Message):
 
     # ヘルプ
     if action == "help":
-        await message.channel.send(
-            "📖 **家計簿Botの使い方**\n\n"
-            "📸 **レシート記録** → 画像を送るだけ\n"
-            "🎤 **声で頼む** → ボイスメッセージを送り、聞き取った内容を確認して「はい」\n"
-            "💰 **収入記録** → 「給料15万入った」「収入5000円 副業」\n"
-            "📊 **収支確認** → 「今月見せて」「先月の明細」「3月の収支」\n"
-            "📂 **カテゴリ別** → 「今月の食費いくら？」「先月の交通費教えて」\n"
-            "✏️ **修正** → 記録後に「備考に領収書ありって入れて」「金額800円に直して」\n"
-            "🗑️ **削除** → 「消して」「取り消し」\n"
-            "✍️ **手入力** → 「手入力」または写真失敗時に自動移行\n"
-            "📋 **確定申告** → 「まとめて」「確定申告用ファイル作って」\n"
-            "⚙️ **初期設定** → 「設定」で事業内容を再設定\n"
-            "🔄 **定期費用** → 「毎月1日に家賃8万円」\n"
-            "💰 **予算設定** → 「食費の予算3万円」\n"
-            "🔍 **検索** → 「セブンの記録」「5000円以上の支出」\n"
-            "📊 **経理モード** → 「経理モード」で税務・経理AIに切り替え\n"
-            "📅 **予定登録** → 「12/2の10時から打ち合わせを入れて」（順番に入力するなら「予定登録」）\n"
-            "💬 **ふだんの言葉で頼めます。** 記録や変更は、内容を見て「はい」と答えるまで実行しません\n"
-            "📅 **予定確認** → 「今週の予定見せて」\n"
-            "✏️ **予定の修正・削除** → 登録メッセージに返信して「場所を変更」「消して」"
-        )
+        await message.channel.send(HELP_TEXT)
+        await open_main_menu(message.channel, message.author)
         return
 
     # unknown：家計簿と無関係なメッセージはスルー
