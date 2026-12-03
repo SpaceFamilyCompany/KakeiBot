@@ -10,10 +10,11 @@ import asyncio
 import json
 import shutil
 import base64
+from collections import deque
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import discord
 from discord.ext import commands, tasks
@@ -22,6 +23,16 @@ import anthropic
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 import aiohttp
+import yaml
+
+# 下のモジュールは import した時点で環境変数を読むので、先に .env を読み込む
+load_dotenv()
+
+import calendar_manager
+import ical_source
+import reception
+import schedule_manager
+import voice_input
 
 try:
     import nisshi  # 航海日誌モジュール
@@ -38,13 +49,11 @@ try:
 except ImportError:
     drive_sync = None
 
-load_dotenv()
-
 DISCORD_TOKEN      = os.getenv("DISCORD_TOKEN")
 ANTHROPIC_KEY      = os.getenv("ANTHROPIC_API_KEY")
 KAKEIBO_DIR        = Path(os.getenv("KAKEIBO_DIR", "data"))
 OUTPUT_DIR         = Path(os.getenv("OUTPUT_DIR", "output"))
-KAKEIBO_CHANNEL_ID = int(os.getenv("KAKEIBO_CHANNEL_ID", "0")) or None
+KAKEIBO_CHANNEL_ID = int(os.getenv("KAKEIBO_CHANNEL_ID") or "0") or None
 
 KAKEIBO_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -54,10 +63,91 @@ STATE_PATH  = KAKEIBO_DIR / "state.json"   # 再起動時の状態復元用
 
 ai_client = anthropic.Anthropic(api_key=ANTHROPIC_KEY)
 
-CATEGORIES = [
-    "食費", "交通費", "通信費", "消耗品費", "仕事経費",
-    "光熱費", "医療費", "娯楽費", "外食費", "衣服費", "日用品", "その他",
-]
+
+# ────────────────────────────────────────────
+# 設定（config.yml：利用者が編集する設定）
+# ※ Botが書き込む設定は config.json（load_config / save_config）
+# ────────────────────────────────────────────
+
+CONFIG_YML_PATH = Path(__file__).resolve().parent / "config.yml"
+
+
+def _default_yaml_config() -> dict:
+    return {
+        "bot": {
+            "allowed_channels": [],
+            "log_file": "kakeibo.log",
+            "log_max_bytes": 200_000,
+            "log_backup_count": 2,
+        },
+        "categories": [
+            "食費", "交通費", "通信費", "消耗品費", "仕事経費",
+            "光熱費", "医療費", "娯楽費", "外食費", "衣服費", "日用品", "その他",
+        ],
+        "ai": {
+            "model": "claude-haiku-5-5",
+            "reception_model": "claude-haiku-5-5",
+            "expert_model": "claude-sonnet-5-5",
+            "receipt_max_tokens": 4096,
+            "category_advice_max_tokens": 2048,
+        },
+        "voice": {
+            "enabled": True,
+            "model": "base",
+        },
+        "business_profile": "",
+        "calendar": {
+            "shop_calendar_id": "",
+            "personal_calendar_id": "",
+            "reminder_discord_user_id": "",
+            "reminder_minutes": 30,
+        },
+    }
+
+
+def load_yaml_config(path: Path = CONFIG_YML_PATH) -> dict:
+    """config.yml を読む。書かれていない項目は初期値で補う。"""
+    if not path.exists():
+        print("⚠️  config.yml が見つかりません。デフォルト設定で起動します。")
+        return _default_yaml_config()
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    for section, values in _default_yaml_config().items():
+        if loaded.get(section) is None:
+            loaded[section] = values
+        elif isinstance(values, dict):
+            for k, v in values.items():
+                if loaded[section].get(k) is None:
+                    loaded[section][k] = v
+    return loaded
+
+
+def _calendar_id(env_name: str, config_key: str) -> str:
+    """カレンダーIDを環境変数 → config.yml の順に探す。
+    サービスアカウントの "primary" は利用者のカレンダーではないので、未設定として扱う。"""
+    cal_id = (os.getenv(env_name) or str(CONFIG["calendar"][config_key])).strip()
+    return "" if cal_id == "primary" else cal_id
+
+
+CONFIG     = load_yaml_config()
+CATEGORIES = CONFIG["categories"]
+AI_MODEL   = os.getenv("KAKEIBO_AI_MODEL") or CONFIG["ai"]["model"]
+ALLOWED_CHANNELS: list[int] = [int(c) for c in CONFIG["bot"]["allowed_channels"]]
+if KAKEIBO_CHANNEL_ID and ALLOWED_CHANNELS and KAKEIBO_CHANNEL_ID not in ALLOWED_CHANNELS:
+    ALLOWED_CHANNELS.append(KAKEIBO_CHANNEL_ID)
+
+# カレンダー設定
+SHOP_CALENDAR_ID     = _calendar_id("SHOP_CALENDAR_ID", "shop_calendar_id")
+PERSONAL_CALENDAR_ID = _calendar_id("PERSONAL_CALENDAR_ID", "personal_calendar_id")
+REMINDER_USER_ID     = CONFIG["calendar"]["reminder_discord_user_id"] or None
+REMINDER_MINUTES     = int(CONFIG["calendar"]["reminder_minutes"])
+
+
+def is_allowed_channel(channel_id: int) -> bool:
+    """config.yml の allowed_channels と環境変数 KAKEIBO_CHANNEL_ID で動作チャンネルを決める。"""
+    if ALLOWED_CHANNELS:
+        return channel_id in ALLOWED_CHANNELS
+    return not KAKEIBO_CHANNEL_ID or channel_id == KAKEIBO_CHANNEL_ID
+
 
 # ────────────────────────────────────────────
 # ログ設定
@@ -66,7 +156,10 @@ CATEGORIES = [
 logger = logging.getLogger("kakeibo")
 logger.setLevel(logging.INFO)
 
-_handler = RotatingFileHandler("kakeibo.log", maxBytes=200_000, backupCount=2, encoding="utf-8")
+_handler = RotatingFileHandler(
+    CONFIG["bot"]["log_file"], maxBytes=CONFIG["bot"]["log_max_bytes"],
+    backupCount=CONFIG["bot"]["log_backup_count"], encoding="utf-8",
+)
 _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
 logger.addHandler(_handler)
 
@@ -99,6 +192,11 @@ last_record_context: dict[int, dict] = {}  # 直近の記録コンテキスト�
 onboarding_state:    dict[int, dict] = {}  # 初回ヒアリング進行中
 pending_duplicate:   dict[int, dict] = {}  # 重複確認待ち
 accounting_mode:     dict[int, bool]  = {}  # 経理モード中のユーザー
+pending_action:        dict[tuple[int, int], dict] = {}  # 受付の確認待ち（ユーザーとチャンネルごと）
+recent_talk:           dict[tuple[int, int], deque] = {}  # 直近3回のやり取り（メモリだけに置く）
+pending_voice:         dict[tuple[int, int], dict] = {}  # 音声の確認待ち（ユーザーとチャンネルごと）
+pending_schedule:      dict[int, dict] = {}  # 予定入力中（ステップ管理）
+pending_schedule_edit: dict[int, dict] = {}  # 予定修正中
 
 
 # ────────────────────────────────────────────
@@ -192,9 +290,36 @@ def search_records(user_id: int, keyword: str = "", min_amount: int = 0,
 # 経理AIアドバイザー（v1.2）
 # ────────────────────────────────────────────
 
+class AIUnavailable(Exception):
+    """AIの返事を使えない（回答を控えた、文章がない）"""
+
+
+def ai_text(response) -> str:
+    """返事の文章だけを取り出す。新しいモデルは、先頭に「考えた内容」のブロックが入ることがある。"""
+    if response.stop_reason == "refusal":
+        raise AIUnavailable("AIが回答を控えました")
+    text = "".join(b.text for b in response.content if b.type == "text").strip()
+    if not text:
+        raise AIUnavailable(f"返事に文章がありませんでした（{response.stop_reason}）")
+    return text
+
+
+async def send_long(channel, text: str, limit: int = 1900):
+    """Discordの1通の上限（2,000字）を超えないように、行の区切りで分けて送る。"""
+    while text:
+        if len(text) <= limit:
+            part, text = text, ""
+        else:
+            cut = text.rfind("\n", 0, limit)
+            cut = cut if cut > limit // 2 else limit
+            part, text = text[:cut], text[cut:].lstrip("\n")
+        await channel.send(part, allowed_mentions=discord.AllowedMentions.none())
+
+
 ACCOUNTING_SYSTEM = """あなたは日本の税務・経理の専門AIアシスタントです。
 個人事業主・フリーランス向けに、確定申告・経費処理・消費税・インボイス制度などについて
 正確でわかりやすいアドバイスを日本語で提供してください。
+回答はDiscordで読むので、1,500字以内にまとめてください。
 
 回答の最初に必ず以下の形式でJSONを1行だけ出力してください：
 {"complexity": "simple" または "complex", "needs_specialist": true または false}
@@ -219,12 +344,12 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
     # Step1: Haiku で高速回答
     try:
         r1 = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=800,
+            model=AI_MODEL,
+            max_tokens=4096,
             system=ACCOUNTING_SYSTEM,
             messages=[{"role": "user", "content": f"{context}質問：{question}"}],
         )
-        full = r1.content[0].text.strip()
+        full = ai_text(r1)
     except Exception as e:
         logger.error(f"経理AI(Haiku)エラー: {e}")
         return "❌ AIへの接続に失敗しました。しばらく待ってから再試行してください。", "error"
@@ -254,16 +379,20 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
     # Step2: complex なら Sonnet で再回答
     if complexity == "complex":
         try:
-            r2 = ai_client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=1500,
+            # 回答を控えたときは、サーバーが代わりのモデルで答える（公式の推奨設定）
+            r2 = ai_client.beta.messages.create(
+                model=CONFIG["ai"]["expert_model"],
+                max_tokens=16000,
+                output_config={"effort": "low"},  # 会話なので浅めに考え、待ち時間を短くする
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
                 system=ACCOUNTING_SYSTEM.replace(
                     'JSONの後に改行して、実際の回答を書いてください。',
                     'JSONの後に改行して、専門的かつ詳細な回答を書いてください。具体的な数字や法的根拠があれば添えてください。'
                 ),
                 messages=[{"role": "user", "content": f"{context}質問：{question}"}],
             )
-            full2 = r2.content[0].text.strip()
+            full2 = ai_text(r2)
             try:
                 answer = "\n".join(full2.split("\n")[1:]).strip()
             except Exception:
@@ -279,7 +408,8 @@ async def ask_accounting(question: str, user_id: int) -> tuple[str, str]:
 
 def get_business_profile() -> str:
     """analyze_receipt に渡す事業プロフィール文を返す。未設定は空文字。"""
-    return load_config().get("business_profile", "")
+    # 「設定」で答えた内容を優先し、なければ config.yml を使う
+    return load_config().get("business_profile") or CONFIG["business_profile"]
 
 def is_onboarding_done() -> bool:
     # Railway環境では環境変数で管理（ファイルは再起動で消える）
@@ -449,11 +579,12 @@ async def parse_manual_ai(text: str, now: datetime) -> dict | None:
 JSONのみ返してください。"""
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=200,
+            model=AI_MODEL,
+            max_tokens=2048,
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        m = re.search(r'\{.*\}', ai_text(response), re.DOTALL)
         if not m:
             return None
         data = json.loads(m.group())
@@ -593,6 +724,17 @@ def create_annual_summary(year: int, user_id: int = 0) -> Path:
         "食費":     "消耗品費",
         "医療費":   "雑費",
         "その他":   "雑費",
+        # config.yml の経費カテゴリ
+        "仕入・消耗品費": "消耗品費",
+        "水道光熱費":     "水道光熱費",
+        "広告宣伝費":     "広告宣伝費",
+        "外注費":         "外注工賃",
+        "旅費交通費":     "旅費交通費",
+        "修繕費":         "修繕費",
+        "地代家賃":       "地代家賃",
+        "保険料":         "損害保険料",
+        "接待交際費":     "接待交際費",
+        "その他経費":     "雑費",
     }
     EXPENSE_ITEMS: list[str] = [
         "租税公課", "荷造運賃", "水道光熱費", "旅費交通費", "通信費",
@@ -628,7 +770,6 @@ def create_annual_summary(year: int, user_id: int = 0) -> Path:
     # ── スタイル共通 ──
     wb = openpyxl.Workbook()
     thin    = Side(style="thin")
-    medium  = Side(style="medium")
     b_thin  = Border(left=thin,   right=thin,   top=thin,   bottom=thin)
     hfill   = PatternFill("solid", fgColor="1F4E79")
     sfill   = PatternFill("solid", fgColor="D6E4F7")
@@ -892,14 +1033,14 @@ async def analyze_receipt(image_bytes: bytes, media_type: str) -> dict | None:
 JSONのみ返してください。"""
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=600,
+            model=AI_MODEL,
+            max_tokens=CONFIG["ai"]["receipt_max_tokens"],
             messages=[{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}},
                 {"type": "text",  "text": prompt},
             ]}],
         )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        m = re.search(r'\{.*\}', ai_text(response), re.DOTALL)
         if not m:
             return None
         data = json.loads(m.group())
@@ -917,85 +1058,27 @@ JSONのみ返してください。"""
     return None
 
 
-async def ask_ai_intent(text: str, now: datetime, last_ctx: dict | None) -> dict:
-    """メッセージの意図をAIで解析して返す。このチャンネルは家計簿専用なので全メッセージを処理。"""
-    ctx_text = "なし（まだ記録していない）"
-    if last_ctx:
-        r = last_ctx["record"]
-        ctx_text = (
-            f"日付：{r.get('date')}　店名：{r.get('name')}　"
-            f"金額：{r.get('amount')}円　カテゴリ：{r.get('category')}　"
-            f"備考：{r.get('note', '')}"
-        )
-
-    prev_year  = now.year if now.month > 1 else now.year - 1
-    prev_month = now.month - 1 if now.month > 1 else 12
-
-    prompt = f"""あなたは家計簿Botです。ユーザーのメッセージの意図を判定してJSONで返してください。
-このチャンネルは家計簿専用なので、全てのメッセージが家計簿に関係すると想定してください。
-
-今日：{now.strftime('%Y-%m-%d')}（{now.year}年{now.month}月）
-先月：{prev_year}年{prev_month}月
-
-【直近の記録】
-{ctx_text}
-
-【ユーザーのメッセージ】
-{text}
-
-【intent一覧と返すJSON】
-
-"edit"   … 直近記録を修正・変更・直す・入れて・書いて・追加して（複数フィールド同時対応）
-  → {{"intent":"edit","edits":[{{"field":"amount","value":"800"}},{{"field":"note","value":"接待"}}]}}
-  ※ 1フィールドでも必ずeditsリスト形式で返すこと
-
-"delete" … 直近記録を消す・削除・取り消す
-  → {{"intent":"delete"}}
-
-"show"   … 収支・明細・一覧を見たい・確認・教えて
-  → {{"intent":"show","year":{now.year},"month":{now.month}}}
-
-"category" … 特定カテゴリの合計・いくら
-  → {{"intent":"category","category":"食費","year":{now.year},"month":{now.month}}}
-
-"income" … 収入を記録したい
-  → {{"intent":"income","amount":15000,"name":"給料"}}
-
-"manual" … 手書き・手入力・写真なしで領収書を入力したい
-  → {{"intent":"manual"}}
-
-"summary" … 年間集計・確定申告・まとめ
-  → {{"intent":"summary","year":{now.year}}}
-- 定期費用の登録（「毎月1日に家賃8万円」「電気代1万円を毎月27日に」）
-  → {{"intent":"add_recurring","name":"家賃","amount":80000,"day":1,"category":"その他","purpose":"個人"}}
-- 予算設定（「食費の予算3万円」「交通費2万円に設定して」）
-  → {{"intent":"set_budget","category":"食費","amount":30000}}
-- 過去記録の検索（「セブンの記録」「5000円以上の支出」「食費を全部見せて」）
-  → {{"intent":"search","keyword":"セブン","min_amount":0,"max_amount":0,"category":""}}
-
-"help"   … 使い方・ヘルプ
-  → {{"intent":"help"}}
-
-"category_advice" … 「これ何費？」「どのカテゴリ？」「経費になる？」などカテゴリの相談
-  → {{"intent":"category_advice","description":"相談内容をそのまま"}}
-
-"unknown" … 挨拶など全く関係ないメッセージ
-  → {{"intent":"unknown"}}
-
-JSONのみ返してください。"""
-
+def reception_hints() -> list[str]:
+    """清掃の設定にある物件名・別名・グループ名。聞き間違いや略称を推測する手がかりとして、受付AIに渡す。
+    単価・担当者名・請求先は渡さない。"""
     try:
-        response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=400,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
-        if m:
-            return json.loads(m.group())
-    except Exception as e:
-        logger.error(f"AI意図解析エラー: {e}")
-    return {"intent": "unknown"}
+        from seisou import config as seisou_config
+        cfg = seisou_config.load()
+    except Exception:
+        return []
+    names = []
+    for p in cfg.properties:
+        names += [p.name, *p.aliases]
+    names += list(cfg.groups)
+    return list(dict.fromkeys(n for n in names if n))[:60]
+
+
+async def ask_ai_intent(text: str, now: datetime, last_ctx: dict | None,
+                        recent=(), pending: str = "") -> dict:
+    """受付AIに、使う機能を選んでもらう。失敗したら reception.ReceptionError を出す。"""
+    return await asyncio.to_thread(
+        reception.decide, ai_client, CONFIG["ai"]["reception_model"], text, now, CATEGORIES,
+        last_ctx["record"] if last_ctx else None, list(recent), pending, reception_hints())
 
 
 async def ask_ai_category_advice(description: str, record: dict | None = None) -> str:
@@ -1026,11 +1109,12 @@ async def ask_ai_category_advice(description: str, record: dict | None = None) -
 
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=200,
+            model=AI_MODEL,
+            max_tokens=CONFIG["ai"]["category_advice_max_tokens"],
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        return response.content[0].text.strip()
+        return ai_text(response)
     except Exception as e:
         logger.error(f"カテゴリアドバイスエラー: {e}")
         return f"カテゴリの候補：{cats}\nどれが近いか教えてください！"
@@ -1059,11 +1143,12 @@ async def ask_ai_reply_edit(text: str, record: dict) -> dict | None:
 
     try:
         response = ai_client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=128,
+            model=AI_MODEL,
+            max_tokens=2048,
+            output_config={"effort": "low"},
             messages=[{"role": "user", "content": prompt}],
         )
-        m = re.search(r'\{.*\}', response.content[0].text.strip(), re.DOTALL)
+        m = re.search(r'\{.*\}', ai_text(response), re.DOTALL)
         if m:
             return json.loads(m.group())
     except Exception as e:
@@ -1080,12 +1165,6 @@ def validate_edit(field: str, raw_value: str, now: datetime) -> tuple[any, str, 
     (new_value, display_value, error_message) を返す。
     error_message が None でなければ失敗。
     """
-    field_labels = {
-        "amount": "金額", "name": "店名", "date": "日付",
-        "category": "カテゴリ", "note": "備考/宛名/但し書き",
-    }
-    label = field_labels.get(field, field)
-
     if field == "amount":
         try:
             v = int(str(raw_value).replace(",", "").replace("円", ""))
@@ -1272,6 +1351,360 @@ def record_confirm_msg(record: dict) -> str:
 # ────────────────────────────────────────────
 
 # ────────────────────────────────────────────
+# スケジュール・Googleカレンダー
+# ────────────────────────────────────────────
+
+# 予定を見たいときの短い言い方（AIが「追加」と間違えやすいので、先に判定する）
+_SHOW_DAYS = {"次": 30, "今日": 1, "明日": 2, "今週": 7, "来週": 14, "今月": 31, "来月": 62}
+_SHOW_RE = re.compile(
+    r"(次|今日|明日|今週|来週|今月|来月)の(予定|清掃|掃除|スケジュール)"
+    r"(は|を|は?いつ|を?(見せて|教えて|確認))?[？?。!！]*")
+
+
+def schedule_show_intent(text: str) -> dict | None:
+    """「次の清掃」「明日の予定は？」などなら、予定を表示する intent を返す。"""
+    m = _SHOW_RE.fullmatch(text.strip())
+    return {"intent": "calendar_show", "calendar": "both", "days": _SHOW_DAYS[m.group(1)]} if m else None
+
+
+# どの入力の途中でも、これだけを送れば抜けられる
+CANCEL_WORDS = {
+    "キャンセル", "中止", "中止して", "やめ", "やめる", "やめて", "取り消し", "取消",
+    "終了", "おわり", "終わり", "終わる", "ストップ", "戻る", "抜ける", "cancel", "exit", "stop", "quit",
+}
+SCHEDULE_TIMEOUT = timedelta(minutes=10)
+
+
+def is_cancel(text: str) -> bool:
+    return text.strip().rstrip("。．.!！").lower() in CANCEL_WORDS
+
+
+def clear_pending(user_id: int) -> bool:
+    """入力中・確認待ちの状態をすべて消す。1つでもあれば True。"""
+    states = (pending_date, pending_delete, pending_confirm, pending_manual, pending_reply_edit,
+              pending_duplicate, pending_schedule, pending_schedule_edit)
+    return any([d.pop(user_id, None) is not None for d in states])
+
+
+def schedule_expired(state: dict, now: datetime) -> bool:
+    """最後の入力から時間がたちすぎていれば True。たっていなければ、入力した時刻を更新する。"""
+    last = state.get("at", now)
+    state["at"] = now
+    return now - last > SCHEDULE_TIMEOUT
+
+
+_calendar_lock = asyncio.Lock()
+
+
+async def run_calendar(func, *args, **kwargs):
+    """カレンダーAPIを別スレッドで1件ずつ呼ぶ（Botを止めないため。接続は同時に使えない）。"""
+    async with _calendar_lock:
+        return await asyncio.to_thread(func, *args, **kwargs)
+
+
+def calendar_ready(calendar_id: str) -> bool:
+    return bool(calendar_id) and calendar_manager.is_available()
+
+
+def schedule_dir(user_id: int) -> Path:
+    """予定の保存先。家計簿の記録と同じく、ユーザーごとに分ける。"""
+    return KAKEIBO_DIR / str(user_id)
+
+
+async def save_schedule_change(user_id: int, func, *args):
+    """予定を変更し、書き換わった月の schedule.json を Drive にバックアップする。"""
+    base   = schedule_dir(user_id)
+    before = {p: p.stat().st_mtime_ns for p in base.glob("*/*/schedule.json")}
+    result = func(base, *args)
+    if drive_sync:
+        for p in base.glob("*/*/schedule.json"):
+            if before.get(p) != p.stat().st_mtime_ns:
+                year, month = p.parent.parent.name, p.parent.name[:2]
+                await asyncio.to_thread(drive_sync.upload, p, f"{user_id}/{year}/{month}/schedule")
+    return result
+
+
+def move_schedule_date(base: Path, year: int, month: int, event_id: str, date_str: str) -> dict | None:
+    """予定の日付を変える。月が変わるときは、保存先の月も移す。"""
+    event = next((s for s in schedule_manager.load_schedules(base, year, month)
+                  if s.get("id") == event_id), None)
+    if event is None:
+        return None
+    dt  = datetime.strptime(date_str, "%Y-%m-%d")
+    new = {**event, "date": date_str, "year": dt.year, "month": dt.month}
+    if (dt.year, dt.month) == (year, month):
+        schedule_manager.update_schedule_by_id(base, year, month, event_id, new)
+        return new
+    # 途中で失敗しても予定が消えないよう、移動先に書いてから元を消す
+    target = schedule_manager.load_schedules(base, dt.year, dt.month) + [new]
+    schedule_manager.save_schedules(base, dt.year, dt.month, target)
+    schedule_manager.update_excel_schedule(base, dt.year, dt.month, target)
+    schedule_manager.delete_schedule_by_id(base, year, month, event_id)
+    return new
+
+
+def parse_schedule_time(text: str) -> tuple[str, bool]:
+    """(時刻, 読み取れたか) を返す。「なし」は空文字。"""
+    if text.strip() in ("なし", "スキップ", "skip", "none"):
+        return "", True
+    value = schedule_manager.parse_time_str(text)
+    try:
+        datetime.strptime(value or "", "%H:%M")
+    except ValueError:
+        return "", False
+    return value, True
+
+
+async def parse_date_input(text: str, now: datetime) -> str | None:
+    """日付テキストをYYYY-MM-DDに変換（AI使用）"""
+    text = text.strip()
+
+    # 直接入力（M/D or M-D）
+    m = re.match(r'^(\d{1,2})[/\-](\d{1,2})$', text)
+    if m:
+        try:
+            dt = datetime(now.year, int(m.group(1)), int(m.group(2)))
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
+    # 「M月D日」形式
+    m = re.match(r'^(\d{1,2})月(\d{1,2})日$', text)
+    if m:
+        try:
+            dt = datetime(now.year, int(m.group(1)), int(m.group(2)))
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
+    # 「今日」「明日」「明後日」
+    shortcuts = {"今日": 0, "本日": 0, "明日": 1, "あした": 1, "明後日": 2, "あさって": 2}
+    if text in shortcuts:
+        return (now + timedelta(days=shortcuts[text])).strftime("%Y-%m-%d")
+
+    # AIで変換
+    prompt = f"""今日：{now.strftime('%Y-%m-%d')}（{schedule_manager.WEEKDAY_JP[now.weekday()]}曜日）
+「{text}」を YYYY-MM-DD 形式に変換してください。
+変換できない場合は「null」と返してください。
+日付のみ返してください。"""
+    try:
+        response = ai_client.messages.create(
+            model=AI_MODEL, max_tokens=1024,
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": prompt}],
+        )
+        result = ai_text(response)
+        if re.match(r'^\d{4}-\d{2}-\d{2}$', result):
+            return result
+    except Exception:
+        pass
+    return None
+
+
+async def handle_schedule_step(message: discord.Message, state: dict, text: str, now: datetime):
+    """スケジュール入力の各ステップを処理"""
+    user_id  = message.author.id
+    step_key = state.get("current_step", "title")
+
+    # キャンセル
+    if text in ("キャンセル", "やめ", "cancel"):
+        pending_schedule.pop(user_id, None)
+        await message.channel.send("❌ 予定の登録をキャンセルしました。")
+        return
+
+    draft = state.get("draft", {})
+
+    if step_key == "title":
+        draft["title"] = text
+        state["draft"] = draft
+        state["current_step"] = "calendar"
+        await message.channel.send("🏪 カレンダーの種類を選んでください：\n「**お店**」または「**個人**」")
+
+    elif step_key == "calendar":
+        if "お店" in text or "店" in text or "shop" in text.lower():
+            draft["calendar"] = "shop"
+        elif "個人" in text or "personal" in text.lower():
+            draft["calendar"] = "personal"
+        else:
+            await message.channel.send("❓ 「**お店**」か「**個人**」で答えてください。\n（「キャンセル」で中止）")
+            return
+        state["draft"] = draft
+        state["current_step"] = "date"
+        cal_name = "お店" if draft["calendar"] == "shop" else "個人"
+        await message.channel.send(f"✅ **{cal_name}**カレンダーに設定しました。\n\n📅 日付を入力してください：\n例：5/20、来週月曜、明日")
+
+    elif step_key == "date":
+        date_str = await parse_date_input(text, now)
+        if not date_str:
+            await message.channel.send("❓ 日付が読み取れませんでした。\n例：5/20、来週月曜、明日（やめるときは「中止」）")
+            return
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        draft["date"]  = date_str
+        draft["year"]  = dt.year
+        draft["month"] = dt.month
+        state["draft"] = draft
+        state["current_step"] = "start_time"
+        weekday = schedule_manager.WEEKDAY_JP[dt.weekday()]
+        await message.channel.send(f"✅ **{dt.month}/{dt.day}（{weekday}）**に設定しました。\n\n⏰ 開始時間は？（スキップは「なし」）\n例：10:00、10時、10時30分")
+
+    elif step_key == "start_time":
+        time_val, ok = parse_schedule_time(text)
+        if not ok:
+            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」、やめるときは「中止」）")
+            return
+        draft["start_time"] = time_val
+        state["draft"] = draft
+        state["current_step"] = "end_time"
+        await message.channel.send("⏰ 終了時間は？（スキップは「なし」）\n例：14:00、14時")
+
+    elif step_key == "end_time":
+        time_val, ok = parse_schedule_time(text)
+        if not ok:
+            await message.channel.send("❓ 時間が読み取れませんでした。\n例：10:00、10時30分（スキップは「なし」、やめるときは「中止」）")
+            return
+        draft["end_time"] = time_val
+        state["draft"] = draft
+        state["current_step"] = "location"
+        await message.channel.send("📍 場所は？（スキップは「なし」）\n例：お店、会議室A")
+
+    elif step_key == "location":
+        if text not in ("なし", "スキップ", "skip", "none", ""):
+            draft["location"] = text
+        else:
+            draft["location"] = ""
+        state["draft"] = draft
+        state["current_step"] = "memo"
+        await message.channel.send("📝 メモ・詳細は？（スキップは「なし」）")
+
+    elif step_key == "memo":
+        if text not in ("なし", "スキップ", "skip", "none", ""):
+            draft["memo"] = text
+        else:
+            draft["memo"] = ""
+        state["draft"] = draft
+        state["current_step"] = "reminder_minutes"
+        await message.channel.send("⏰ リマインダーは何分前に通知しますか？（スキップは「なし」）\n例：30、60")
+
+    elif step_key == "reminder_minutes":
+        if text in ("なし", "スキップ", "skip", "none", ""):
+            draft["reminder_minutes"] = REMINDER_MINUTES
+        else:
+            try:
+                draft["reminder_minutes"] = int(re.sub(r'[^\d]', '', text))
+            except ValueError:
+                draft["reminder_minutes"] = REMINDER_MINUTES
+        state["draft"] = draft
+        state["current_step"] = "recurrence"
+        await message.channel.send("🔁 繰り返しはありますか？\n「**なし**」「**毎日**」「**毎週**」「**毎月**」")
+
+    elif step_key == "recurrence":
+        if "毎日" in text or "daily" in text.lower():
+            draft["recurrence"] = "daily"
+        elif "毎週" in text or "weekly" in text.lower():
+            draft["recurrence"] = "weekly"
+        elif "毎月" in text or "monthly" in text.lower():
+            draft["recurrence"] = "monthly"
+        else:
+            draft["recurrence"] = "none"
+        state["draft"] = draft
+        state["current_step"] = "confirm"
+
+        # 確認メッセージ
+        confirm_text = schedule_manager.format_schedule_confirm(draft)
+        await message.channel.send(
+            f"✅ 内容を確認してください：\n{confirm_text}\n"
+            f"「**はい**」で登録 / 「**いいえ**」でキャンセル / 「**修正**」で最初から"
+        )
+
+    elif step_key == "confirm":
+        if text in ("はい", "yes", "YES", "うん", "ok", "OK", "おk"):
+            draft["id"] = schedule_manager.make_event_id(draft["date"], draft["title"])
+
+            # 先に入力中の状態を消す（連続の「はい」で二重登録しないように）
+            pending_schedule.pop(user_id, None)
+
+            # Googleカレンダーに追加
+            google_event_id = None
+            cal_id = SHOP_CALENDAR_ID if draft.get("calendar") == "shop" else PERSONAL_CALENDAR_ID
+            if not calendar_ready(cal_id):
+                gcal_status = "ℹ️ Googleカレンダーは未設定のため、Botの中だけに保存しました。"
+            else:
+                try:
+                    start_time = draft.get("start_time") or "09:00"
+                    end_time   = draft.get("end_time")
+                    start_dt = datetime.fromisoformat(f"{draft['date']}T{start_time}:00")
+                    end_dt   = datetime.fromisoformat(f"{draft['date']}T{end_time}:00") if end_time else None
+                    event = await run_calendar(
+                        calendar_manager.add_event,
+                        calendar_id=cal_id, title=draft["title"],
+                        start_dt=start_dt, end_dt=end_dt,
+                        description=draft.get("memo", ""),
+                        reminder_minutes=draft.get("reminder_minutes", REMINDER_MINUTES),
+                    )
+                    google_event_id = event.get("id")
+                    gcal_status = "✅ Googleカレンダーにも追加しました！"
+                except Exception as e:
+                    logger.warning(f"Googleカレンダー追加エラー: {e}")
+                    gcal_status = "⚠️ Googleカレンダーへの追加に失敗しました（Botの中には保存しました）。"
+
+            draft["google_event_id"] = google_event_id
+            draft["google_calendar_id"] = cal_id if google_event_id else ""
+
+            # ローカル保存
+            await save_schedule_change(user_id, schedule_manager.add_schedule, draft)
+
+            confirm_text = schedule_manager.format_schedule_confirm(draft)
+            await message.channel.send(
+                f"✅ 予定を登録しました！\n{confirm_text}\n{gcal_status}\n"
+                f"↩️ このメッセージに返信すると予定を修正・削除できます\n"
+                f"||[schedule_id:{draft['id']}:{draft['year']}:{draft['month']}]||"
+            )
+            logger.info(f"📅 予定登録完了: {draft['title']} {draft['date']}")
+
+        elif text in ("修正", "やり直し"):
+            state["current_step"] = "title"
+            state["draft"] = {}
+            await message.channel.send("✏️ 最初からやり直します。\n\n📝 タイトルを入力してください：")
+
+        else:
+            pending_schedule.pop(user_id, None)
+            await message.channel.send("❌ キャンセルしました。")
+
+
+_reminded: dict[tuple, datetime] = {}  # 通知済みの予定（同じ予定を2回通知しない）
+
+
+@tasks.loop(minutes=1)
+async def reminder_task():
+    """1分ごとにカレンダーをチェックしてDiscordにリマインダーを送る"""
+    try:
+        names: dict[str, str] = {}
+        for cal_id, name in ((SHOP_CALENDAR_ID, "お店"), (PERSONAL_CALENDAR_ID, "個人")):
+            if cal_id:
+                names.setdefault(cal_id, name)
+        now = datetime.now()
+        for key in [k for k, t in _reminded.items() if now - t > timedelta(hours=1)]:
+            _reminded.pop(key)
+
+        upcoming = await run_calendar(
+            calendar_manager.get_upcoming_for_reminder, list(names), REMINDER_MINUTES)
+        for event in upcoming:
+            key = (event["calendar_id"], event["id"], event["start"])
+            if key in _reminded:
+                continue
+            user = await bot.fetch_user(int(REMINDER_USER_ID))
+            await user.send(
+                f"⏰ **リマインダー**\n"
+                f"【{names[event['calendar_id']]}カレンダー】\n"
+                f"{calendar_manager.format_event(event)} が約{REMINDER_MINUTES}分後に始まります！"
+            )
+            _reminded[key] = now
+            logger.info("⏰ リマインダー送信")
+    except Exception as e:
+        logger.error(f"リマインダーエラー: {e}")
+
+
+# ────────────────────────────────────────────
 # 定期タスク（毎日0時）
 # ────────────────────────────────────────────
 
@@ -1323,7 +1756,7 @@ async def on_message_delete(message: discord.Message):
     """Botの確認メッセージが削除されたら対応するレコードも削除する。"""
     if message.author != bot.user:
         return
-    if KAKEIBO_CHANNEL_ID and message.channel.id != KAKEIBO_CHANNEL_ID:
+    if not is_allowed_channel(message.channel.id):
         return
 
     content  = message.content or ""
@@ -1371,29 +1804,349 @@ async def on_ready():
 
     # nisshi動作確認ログ
     if nisshi:
-        logger.info(f"✅ nisshi loaded / NOTION_TOKEN={'set' if nisshi.NOTION_TOKEN else 'MISSING'}")
+        logger.info(
+            f"✅ nisshi loaded / NOTION_TOKEN={'set' if nisshi.NOTION_TOKEN else 'MISSING'}"
+            f" / MEMO_PAGE_ID={'set' if nisshi.MEMO_PAGE_ID else 'MISSING'}"
+        )
     else:
         logger.warning("⚠️ nisshi not loaded")
 
     logger.info(f"✅ Bot起動: {bot.user}")
     print(f"✅ 家計簿Bot起動しました: {bot.user}")
-    if not KAKEIBO_CHANNEL_ID:
+    if not KAKEIBO_CHANNEL_ID and not ALLOWED_CHANNELS:
         print("⚠️  警告: KAKEIBO_CHANNEL_ID が未設定です。全チャンネルで動作するためAPI消費が増えます。")
         print("    .env に KAKEIBO_CHANNEL_ID=チャンネルID を設定することを強く推奨します。")
     if not daily_check.is_running():
         daily_check.start()
+    if (REMINDER_USER_ID and not reminder_task.is_running()
+            and (calendar_ready(SHOP_CALENDAR_ID) or calendar_ready(PERSONAL_CALENDAR_ID))):
+        reminder_task.start()
+        logger.info("⏰ リマインダータスク開始")
     if not is_onboarding_done() and KAKEIBO_CHANNEL_ID:
         try:
             ch = bot.get_channel(KAKEIBO_CHANNEL_ID)
             if ch:
                 await ch.send(
-                    "👋 **家計簿Bot へようこそ！初期設定を行います。**\n\n"
-                    "**Q1. 事業の種類を教えてください。**\n"
-                    "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
-                    "「スキップ」で省略（後で「設定」と送ると再設定できます）"
+                    "👋 **家計簿Bot へようこそ！**\n\n"
+                    "「**設定**」と送ると、初期設定（3問）を始めます。"
                 )
         except Exception as e:
             logger.warning(f"初期設定メッセージ送信失敗: {e}")
+
+
+YES_WORDS = ("はい", "yes", "YES", "うん", "おk", "ok", "OK")
+
+
+FIELD_LABELS = {"amount": "金額", "name": "店名", "date": "日付", "category": "カテゴリ", "note": "備考"}
+
+
+class InvalidAction(Exception):
+    """AIが読み取った内容に問題がある（利用者にそのまま見せる）"""
+
+
+NL = "\n"
+
+
+def months_with_records_text(user_id: int) -> str:
+    """記録がある月を、案内の1行にして返す。"""
+    found = []
+    for p in sorted((KAKEIBO_DIR / str(user_id)).glob("*/*/records.json")):
+        try:
+            n = len(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if n:
+            found.append(f"{p.parent.parent.name}年{int(p.parent.name[:2])}月（{n}件）")
+    if not found:
+        return "・記録がある月は、まだありません（この記録は、本番のBotとは別のデータです）。"
+    return "・記録がある月：" + "、".join(found[-6:])
+
+
+def clamp_days(value, default: int = 7) -> int:
+    """AIが返した日数を、1〜366日に収める（極端な値で止まらないように）。"""
+    try:
+        days = int(value or default)
+    except (TypeError, ValueError):
+        days = default
+    return max(1, min(days, 366))
+
+
+def valid_year_month(year, month) -> bool:
+    return isinstance(year, int) and isinstance(month, int) and 2000 <= year <= 2100 and 1 <= month <= 12
+
+
+def _check_amount(value) -> None:
+    if not 0 < value <= 100_000_000:
+        raise InvalidAction("金額を読み取れませんでした。金額を数字で送ってください。")
+
+
+def _check_date(value: str) -> datetime:
+    try:
+        return datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        raise InvalidAction("日付を読み取れませんでした。「12/2」のように送ってください。") from None
+
+
+def _check_category(value: str) -> str:
+    return value if value in CATEGORIES else CATEGORIES[-1]
+
+
+def prepare_action(intent: dict, now: datetime, record: dict | None) -> str:
+    """AIが読み取った内容を確かめて整え、確認に使う文を返す。"""
+    action = intent["intent"]
+    if action == "expense":
+        if not intent["items"]:
+            raise InvalidAction("支出の内容を読み取れませんでした。")
+        if len(intent["items"]) > 20:
+            raise InvalidAction("一度に記録できるのは20件までです。分けて送ってください。")
+        lines = []
+        for item in intent["items"]:
+            _check_amount(item["amount"])
+            _check_date(item["date"])
+            item["category"] = _check_category(item["category"])
+            lines.append(f"💸 {item['date']}　{item['name']}　¥{item['amount']:,}　{item['category']}（{item['purpose']}）")
+        if len(lines) > 1:
+            lines.append(f"合計：¥{sum(i['amount'] for i in intent['items']):,}")
+        return "**支出を記録**\n" + "\n".join(lines)
+    if action == "income":
+        _check_amount(intent["amount"])
+        return f"**収入を記録**\n💰 {now:%Y-%m-%d}　{intent['name']}　¥{intent['amount']:,}"
+    if action == "edit":
+        if not record:
+            raise InvalidAction("直す記録がありません。直したい記録のメッセージに返信してください。")
+        lines = []
+        for e in intent["edits"]:
+            new, value, error = validate_edit(e["field"], e["value"], now)
+            if error:
+                raise InvalidAction(error.removeprefix("❌ "))
+            if e["field"] == "amount":
+                _check_amount(new)
+            elif e["field"] == "date":
+                _check_date(new)
+            lines.append(f"✏️ {FIELD_LABELS[e['field']]}：{record.get(e['field'], '')} → {value}")
+        if not lines:
+            raise InvalidAction("直す内容を読み取れませんでした。")
+        return f"**記録を修正**（{record.get('date')} {record.get('name')} ¥{record.get('amount', 0):,}）\n" + "\n".join(lines)
+    if action == "add_recurring":
+        _check_amount(intent["amount"])
+        if not 1 <= intent["day"] <= 31:
+            raise InvalidAction("毎月の日は、1〜31で送ってください。")
+        intent["category"] = _check_category(intent["category"])
+        return (f"**毎月の費用を登録**\n🔄 毎月{intent['day']}日　{intent['name']}　¥{intent['amount']:,}　"
+                f"{intent['category']}（{intent['purpose']}）")
+    if action == "set_budget":
+        _check_amount(intent["amount"])
+        if intent["category"] not in CATEGORIES:
+            raise InvalidAction("予算のカテゴリが見つかりません。使えるカテゴリ：" + " / ".join(CATEGORIES))
+        return f"**月の予算を設定**\n💰 {intent['category']}　¥{intent['amount']:,}"
+    if action == "schedule_add":
+        dt = _check_date(intent["date"])
+        for k in ("start_time", "end_time"):
+            value, ok = parse_schedule_time(intent[k] or "なし")
+            if not ok:
+                raise InvalidAction("時間を読み取れませんでした。「10:00」のように送ってください。")
+            intent[k] = value
+        intent.update(year=dt.year, month=dt.month, reminder_minutes=REMINDER_MINUTES)
+        return "**予定を登録**\n" + schedule_manager.format_schedule_confirm(intent)
+    raise InvalidAction("この操作には対応していません。")
+
+
+async def propose_action(message: discord.Message, intent: dict, now: datetime, record: dict | None):
+    """内容を見せて「はい」を待つ。まだ何も変えない。"""
+    try:
+        summary = prepare_action(intent, now, record)
+    except InvalidAction as e:
+        await message.channel.send(f"❓ {e}")
+        return
+    note = ""
+    if intent["intent"] == "schedule_add" and ical_source.is_configured():
+        note = "※ Botの中だけに登録します（Googleカレンダーには入りません）。\n"
+    pending_action[(message.author.id, message.channel.id)] = {
+        "intent": intent, "summary": summary, "record": record, "at": now}
+    await message.channel.send(
+        f"📋 この内容でいいですか？\n{summary[:1500]}\n{note}"
+        "「**はい**」で実行 / 「**いいえ**」で中止 / 違うところは、そのまま言い直してください。",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+async def execute_action(message: discord.Message, state: dict, now: datetime):
+    """「はい」と確認された内容だけを実行する。"""
+    intent, user_id = state["intent"], message.author.id
+    action = intent["intent"]
+
+    if action == "expense":
+        for i, item in enumerate(intent["items"]):
+            dt = datetime.strptime(item["date"], "%Y-%m-%d")
+            record = {
+                "id": make_record_id(item["date"], f"manual{i}"),
+                "year": dt.year, "month": dt.month, "date": item["date"], "type": "支出",
+                "name": item["name"], "amount": item["amount"], "category": item["category"],
+                "purpose": item["purpose"], "note": "手入力", "receipt_file": None, "user_id": user_id,
+            }
+            add_record(record)
+            set_last_context(user_id, record)
+            await message.channel.send(f"✅ 記録しました！\n{record_confirm_msg(record)}")
+        return
+
+    if action == "edit":
+        record = state["record"]
+        idx, _ = find_record_by_id(record["year"], record["month"], record["id"], user_id)
+        if idx is None:
+            await message.channel.send("❌ 記録が見つかりませんでした。")
+            return
+        ok_lines, err_lines = apply_edits(user_id, intent["edits"], record["year"], record["month"], idx, now)
+        if ok_lines:
+            await message.channel.send("✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
+        for err in err_lines:
+            await message.channel.send(err)
+        return
+
+    if action == "schedule_add":
+        draft = {k: v for k, v in intent.items() if k != "intent"}
+        await handle_schedule_step(message, {"current_step": "confirm", "draft": draft}, "はい", now)
+        return
+
+    # 収入記録
+    if action == "income":
+        amount = int(str(intent.get("amount", 0)).replace(",",""))
+        name   = str(intent.get("name", "収入")).strip() or "収入"
+        record = {
+            "id": make_record_id(now.strftime("%Y-%m-%d"), "income"),
+            "year": now.year, "month": now.month, "date": now.strftime("%Y-%m-%d"),
+            "type": "収入", "name": name, "amount": amount, "category": "収入", "note": "",
+            "user_id": user_id,
+        }
+        add_record(record)
+        set_last_context(user_id, record)
+        logger.info(f"💰 収入: {name} ¥{amount:,}")
+        await message.channel.send(f"✅ 収入を記録しました！\n{record_confirm_msg(record)}")
+        return
+
+    # 定期費用の登録
+    if action == "add_recurring":
+        item = {
+            "name":     intent.get("name", ""),
+            "amount":   intent.get("amount", 0),
+            "day":      intent.get("day", 1),
+            "category": intent.get("category", "その他"),
+            "purpose":  intent.get("purpose", "個人"),
+            "type":     "支出",
+            "user_id":  user_id,
+        }
+        if not item["name"] or not item["amount"]:
+            await message.channel.send("❓ 名前と金額が読み取れませんでした。\n例：「毎月1日に家賃8万円」")
+            return
+        items = get_recurring()
+        items = [i for i in items if not (i["name"] == item["name"] and i["user_id"] == user_id)]
+        items.append(item)
+        set_recurring(items)
+        await message.channel.send(
+            f"🔄 定期費用を登録しました！\n"
+            f"`毎月{item['day']}日 / {item['name']} / ¥{item['amount']:,} / {item['category']}`\n"
+            f"毎月自動で記録されます。"
+        )
+        return
+
+    # 予算設定
+    if action == "set_budget":
+        cat    = intent.get("category", "")
+        amount = intent.get("amount", 0)
+        if not cat or not amount:
+            await message.channel.send("❓ カテゴリと金額が読み取れませんでした。\n例：「食費の予算3万円」")
+            return
+        budgets = get_budgets()
+        budgets[cat] = amount
+        set_budgets(budgets)
+        await message.channel.send(f"💰 **{cat}**の月予算を **¥{amount:,}** に設定しました！\n80%超えたら通知します。")
+        return
+
+
+async def count_calendar(message: discord.Message, intent: dict):
+    """予定名に言葉が入っている予定を数える。予定名は表示しない。"""
+    if not ical_source.is_configured():
+        await message.channel.send("⚠️ カレンダーが未設定のため、予定を数えられません。")
+        return
+    keywords = [k.strip() for k in intent["keywords"] if k.strip()][:10]
+    year, m1, m2 = intent["year"], intent["month_from"], intent["month_to"]
+    if not keywords or not 2000 <= year <= 2100 or not 1 <= m1 <= m2 <= 12:
+        await message.channel.send("❓ 数える言葉と期間を読み取れませんでした。例：「今年の01と02の合算」")
+        return
+    first = datetime(year, m1, 1).date()
+    last = ((datetime(year, m2, 28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)).date()
+    try:
+        async with message.channel.typing():
+            events = await asyncio.to_thread(ical_source.fetch, first, last)
+    except ical_source.IcalError as e:
+        logger.warning(f"カレンダー取得に失敗: {e}")
+        await message.channel.send(f"⚠️ {e}")
+        return
+    result = ical_source.count_by_keywords(events, keywords)
+    words = "」「".join(keywords)
+    period = f"{year}年{m1}月" if m1 == m2 else f"{year}年{m1}〜{m2}月"
+    lines = [f"🗓️ 「{words}」を含む予定（{period}）"]
+    if result["total"] == 0:
+        lines.append(f"該当する予定は、ありませんでした（この期間の予定は全部で{len(events)}件です）。")
+        lines.append("【考えられる原因】")
+        if not events:
+            lines += await asyncio.to_thread(ical_source.explain_empty, year, m2, datetime.now().date())
+        else:
+            lines.append("・この期間に予定はありますが、予定名に言葉が入っていません。別の書き方（略称など）で試してください。")
+    else:
+        lines.append(f"合計：**{result['total']}件**" + ("（同じ予定は1件と数えます）" if len(keywords) > 1 else ""))
+        lines.append("月別：" + " / ".join(f"{m}月 {n}件" for (_, m), n in result["per_month"].items()))
+        if len(keywords) > 1:
+            lines.append("言葉ごと：" + " / ".join(f"「{k}」{n}件" for k, n in result["per_keyword"].items()))
+    lines.append("※ 予定名に言葉が入っている予定を数えています（予定名は表示しません）。違う意味の予定が混ざることがあります。")
+    await message.channel.send("\n".join(lines))
+
+
+async def handle_voice(message: discord.Message) -> bool:
+    """ボイスメッセージを文字にして確認する。ここで処理が終わったら True。
+    「はい」なら message を聞き取った文に置き換えて False を返し、通常の処理に進める。"""
+    if not CONFIG["voice"]["enabled"] or not is_allowed_channel(message.channel.id):
+        return False
+    key = (message.author.id, message.channel.id)
+
+    # 音声のやり取りが始まる、または続くときは、古い受付の確認待ちを外す（あとの「はい」で動かないように）
+    if voice_input.find_voice(message) or key in pending_voice:
+        pending_action.pop(key, None)
+
+    voice = voice_input.find_voice(message)
+    if voice:
+        pending_voice.pop(key, None)
+        await message.channel.send("🎤 聞き取っています...（少し時間がかかります）")
+        try:
+            text = await voice_input.transcribe(voice, CONFIG["voice"]["model"])
+        except voice_input.VoiceError as e:
+            await message.channel.send(f"⚠️ {e}")
+            return True
+        pending_voice[key] = {"text": text, "reference": message.reference, "at": datetime.now()}
+        await message.channel.send(
+            f"🎤 こう聞き取りました：\n> {text.replace(chr(10), ' ')[:1500]}\n\n"
+            "「**はい**」で実行 / 「**いいえ**」で取り消し\n"
+            "違うときは、正しい内容を文字で送ってください。",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return True
+
+    state = pending_voice.pop(key, None)
+    if not state:
+        return False
+    answer = message.content.strip()
+    if datetime.now() - state["at"] > timedelta(minutes=5):
+        if answer in YES_WORDS or answer == "いいえ":
+            await message.channel.send("⏱️ 確認の時間が過ぎました。もう一度、声で送ってください。")
+            return True
+        return False
+    if answer in YES_WORDS:
+        message.content   = state["text"]
+        message.reference = state["reference"]  # 記録への返信として話した場合も、返信として扱う
+        return False
+    if answer in ("いいえ", "no", "NO", "キャンセル"):
+        await message.channel.send("❌ 取り消しました。")
+        return True
+    return False  # それ以外は、文字での言い直しとして処理する
 
 
 @bot.event
@@ -1401,8 +2154,31 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
+    # ボイスメッセージ（「はい」のあとは、文字で送ったときと同じ処理に進む）
+    if await handle_voice(message):
+        return
+
     user_id  = message.author.id
     text_raw = message.content.strip()
+
+    # 受付の確認待ち。次のメッセージで必ず外す（あとの「はい」で古い内容を実行しないため）
+    talk_key = (user_id, message.channel.id)
+    previous = pending_action.pop(talk_key, None)
+    if previous:
+        fresh = datetime.now() - previous["at"] <= timedelta(minutes=5)
+        if text_raw in YES_WORDS and not message.attachments:
+            if fresh:
+                await execute_action(message, previous, datetime.now())
+                recent_talk.pop(talk_key, None)
+            else:
+                await message.channel.send("⏱️ 確認の時間が過ぎました。もう一度送ってください。")
+            return
+        if is_cancel(text_raw) or text_raw in ("いいえ", "no", "NO", "だめ", "違う"):
+            recent_talk.pop(talk_key, None)
+            await message.channel.send("❌ 中止しました。何も変えていません。")
+            return
+        if not fresh:
+            previous = None
 
     # 航海日誌処理（Notionメモ自動保存）
     if nisshi and await nisshi.handle(message):
@@ -1439,6 +2215,7 @@ async def on_message(message: discord.Message):
                 "name": store_name, "amount": amount,
                 "category": cat, "purpose": purpose,
                 "note": note, "receipt_file": fname if not receipt_saved else None,
+                "user_id": user_id,
             }
             receipt_saved = True
             add_record(record)
@@ -1455,9 +2232,24 @@ async def on_message(message: discord.Message):
             pass
 
     # ── チャンネル制限 ──
-    if KAKEIBO_CHANNEL_ID and message.channel.id != KAKEIBO_CHANNEL_ID:
+    if not is_allowed_channel(message.channel.id):
         await bot.process_commands(message)
         return
+
+    # ── 取り消し：どの入力の途中でも抜けられるようにする ──
+    if is_cancel(text_raw):
+        if user_id in onboarding_state:
+            message.content = "キャンセル"  # 初期設定は、下の処理で「スキップ」と同じ扱いにする
+        else:
+            was_accounting = accounting_mode.pop(user_id, None)
+            recent_talk.pop(talk_key, None)
+            if clear_pending(user_id):
+                await message.channel.send("❌ 入力を中止しました。")
+            elif was_accounting:
+                await message.channel.send("📒 経理モードを終了しました。通常の家計簿モードに戻ります。")
+            else:
+                await message.channel.send("ℹ️ 今、入力中の操作はありません。使い方は「ヘルプ」と送ってください。")
+            return
 
     # ── 経理モードの切り替えを最優先で処理 ──
     if text_raw in ["経理モード", "けいりもーど", "経理", "会計モード", "終了", "おわり", "exit"]:
@@ -1483,7 +2275,8 @@ async def on_message(message: discord.Message):
             return
         await message.channel.send("🤔 調べています...")
         answer, model_used = await ask_accounting(text_raw, user_id)
-        await message.channel.send(
+        await send_long(
+            message.channel,
             f"📊 **経理AIの回答** （{model_used}）\n\n{answer}\n\n"
             f"*⚠️ 重要な判断は税理士にご確認ください。*"
         )
@@ -1545,10 +2338,104 @@ async def on_message(message: discord.Message):
             return
 
     # ══════════════════════════════════════
+    # 予定の入力中・修正中（画像はレシートとして処理する）
+    # ══════════════════════════════════════
+    # 時間がたった入力は取り消し、今のメッセージは普通に処理する
+    for states in (pending_schedule, pending_schedule_edit):
+        if user_id in states and schedule_expired(states[user_id], now):
+            states.pop(user_id)
+            await message.channel.send("⏱️ 時間がたったので、予定の入力を中止しました。")
+
+    # 入力の途中で「次の予定」などと送られたら、登録をやめて予定を見せる
+    if (user_id in pending_schedule and schedule_show_intent(text)
+            and pending_schedule[user_id].get("current_step")
+            in ("title", "calendar", "date", "start_time", "end_time")):
+        pending_schedule.pop(user_id)
+        await message.channel.send("📅 予定の登録をやめて、予定を表示します。")
+
+    if user_id in pending_schedule and text and not message.attachments:
+        await handle_schedule_step(message, pending_schedule[user_id], text, now)
+        return
+
+    if user_id in pending_schedule_edit and text:
+        state    = pending_schedule_edit.pop(user_id)
+        event_id = state["event_id"]
+        year     = state["year"]
+        month    = state["month"]
+        field    = state["field"]
+
+        if text in ("キャンセル", "やめ"):
+            await message.channel.send("❌ 修正をキャンセルしました。")
+            return
+
+        # フィールド別に変換
+        update_val = text
+        if field == "start_time" or field == "end_time":
+            update_val, ok = parse_schedule_time(text)
+            if not ok:
+                pending_schedule_edit[user_id] = state
+                await message.channel.send("❓ 時間が読み取れませんでした。例：10:00、10時30分（「キャンセル」で中止）")
+                return
+        elif field == "date":
+            update_val = await parse_date_input(text, now)
+            if not update_val:
+                pending_schedule_edit[user_id] = state
+                await message.channel.send("❓ 日付が読み取れませんでした。")
+                return
+        elif field == "reminder_minutes":
+            try:
+                update_val = int(re.sub(r'[^\d]', '', text))
+            except ValueError:
+                update_val = REMINDER_MINUTES
+        elif field == "calendar":
+            update_val = "shop" if "お店" in text else "personal"
+        elif field == "recurrence":
+            mapping = {"毎日": "daily", "毎週": "weekly", "毎月": "monthly", "なし": "none"}
+            update_val = mapping.get(text, "none")
+
+        if field == "date":
+            moved = await save_schedule_change(user_id, move_schedule_date, year, month, event_id, update_val)
+            ok = moved is not None
+            if moved:
+                year, month = moved["year"], moved["month"]
+        else:
+            ok = await save_schedule_change(
+                user_id, schedule_manager.update_schedule_by_id, year, month, event_id, {field: update_val})
+        if ok:
+            field_labels = {
+                "title": "タイトル", "date": "日付", "start_time": "開始時間",
+                "end_time": "終了時間", "location": "場所", "memo": "メモ",
+                "reminder_minutes": "リマインダー", "calendar": "カレンダー", "recurrence": "繰り返し"
+            }
+            await message.channel.send(
+                f"✅ **{field_labels.get(field, field)}** を「{update_val or 'なし'}」に修正しました！\n"
+                f"※ Googleカレンダー側の予定は変わりません。\n"
+                f"↩️ 続けて修正・削除するときは、このメッセージに返信してください\n"
+                f"||[schedule_id:{event_id}:{year}:{month}]||"
+            )
+        else:
+            await message.channel.send("❌ 修正に失敗しました。")
+        return
+
+    # ══════════════════════════════════════
     # ② 削除確認待ち
     # ══════════════════════════════════════
     if user_id in pending_delete:
         state = pending_delete.pop(user_id)
+
+        # カレンダー予定の削除
+        if state.get("type") == "calendar":
+            target = state["events_map"].get(text)
+            if not target:
+                await message.channel.send("❌ キャンセルしました。")
+                return
+            cal_id, event_id, title = target
+            if await run_calendar(calendar_manager.delete_event, cal_id, event_id):
+                await message.channel.send(f"🗑️ 予定「{title}」を削除しました！")
+            else:
+                await message.channel.send("❌ 予定の削除に失敗しました。カレンダーの共有設定を確認してください。")
+            return
+
         if text in ["はい", "yes", "YES", "うん", "おk", "ok", "OK"]:
             deleted = delete_record_by_index(state["year"], state["month"], state["index"], user_id)
             receipt_file = deleted.get("receipt_file")
@@ -1729,7 +2616,11 @@ async def on_message(message: discord.Message):
                     return
 
                 # リプライ内容をAIで解析
-                intent = await ask_ai_intent(text, now, {"record": target, "year": r_year, "month": r_month, "index": idx})
+                try:
+                    intent = await ask_ai_intent(text, now, {"record": target})
+                except reception.ReceptionError as e:
+                    await message.channel.send(f"⚠️ {e}")
+                    return
 
                 if intent.get("intent") == "delete":
                     pending_delete[user_id] = {"year": r_year, "month": r_month, "index": idx, "record": target}
@@ -1741,14 +2632,7 @@ async def on_message(message: discord.Message):
                     return
 
                 if intent.get("intent") == "edit":
-                    edits = intent.get("edits", [])
-                    if not edits and intent.get("field"):
-                        edits = [{"field": intent.get("field"), "value": intent.get("value","")}]
-                    ok_lines, err_lines = apply_edits(user_id, edits, r_year, r_month, idx, now)
-                    if ok_lines:
-                        await message.channel.send(f"✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
-                    for err in err_lines:
-                        await message.channel.send(err)
+                    await propose_action(message, intent, now, target)
                     return
 
                 # その他のリプライ操作案内
@@ -1757,6 +2641,57 @@ async def on_message(message: discord.Message):
                     "　🗑️ 削除したい → 「消して」「取り消し」\n"
                     "　✏️ 修正したい → 「金額を800円に」「備考に交通費と入れて」など"
                 )
+                return
+
+            # スケジュールのリプライ処理
+            sched_match = re.search(r'\[schedule_id:([^:]+):(\d+):(\d+)\]', ref_msg.content)
+            if sched_match:
+                event_id = sched_match.group(1)
+                r_year   = int(sched_match.group(2))
+                r_month  = int(sched_match.group(3))
+
+                # 削除
+                if any(w in text for w in ["消して", "削除", "取り消し"]):
+                    deleted = await save_schedule_change(
+                        user_id, schedule_manager.delete_schedule_by_id, r_year, r_month, event_id)
+                    if deleted:
+                        # Googleカレンダーからも削除（登録したときのカレンダーを使う）
+                        note = ""
+                        if deleted.get("google_event_id"):
+                            cal_id = deleted.get("google_calendar_id", "")
+                            if not (calendar_ready(cal_id) and await run_calendar(
+                                    calendar_manager.delete_event, cal_id, deleted["google_event_id"])):
+                                note = "\n⚠️ Googleカレンダー側は削除できませんでした。"
+                        await message.channel.send(f"🗑️ 予定「{deleted['title']}」を削除しました！{note}")
+                    else:
+                        await message.channel.send("❌ 予定が見つかりませんでした。")
+                    return
+
+                # 修正：AIでフィールドを特定
+                field_map = {
+                    "タイトル": "title", "日付": "date", "開始": "start_time",
+                    "終了": "end_time", "場所": "location", "メモ": "memo",
+                    "リマインダー": "reminder_minutes", "カレンダー": "calendar", "繰り返し": "recurrence"
+                }
+                detected_field = None
+                for label, fname in field_map.items():
+                    if label in text:
+                        detected_field = fname
+                        break
+
+                if detected_field:
+                    pending_schedule_edit[user_id] = {
+                        "at": now, "event_id": event_id, "year": r_year,
+                        "month": r_month, "field": detected_field,
+                    }
+                    label = [k for k, v in field_map.items() if v == detected_field][0]
+                    await message.channel.send(f"✏️ 新しい**{label}**を入力してください：\n（「キャンセル」で中止）")
+                else:
+                    await message.channel.send(
+                        "💬 この予定に対してできる操作：\n"
+                        "　🗑️ 削除 → 「消して」「削除」\n"
+                        "　✏️ 修正 → 「タイトルを〇〇に」「場所を変更」「時間を14時に」など"
+                    )
                 return
 
     # ══════════════════════════════════════
@@ -1813,6 +2748,7 @@ async def on_message(message: discord.Message):
                     "amount": first_rec.get("amount",0), "category": first_rec.get("category","その他"),
                     "purpose": first_rec.get("purpose","個人"),
                     "note": user_comment if user_comment else first_rec.get("note",""), "receipt_file": None,
+                    "user_id": user_id,
                 }
                 pending_date[user_id] = {
                     "record": record, "receipt_bytes": image_bytes,
@@ -1894,6 +2830,7 @@ async def on_message(message: discord.Message):
                     "purpose":      purpose,
                     "note":         note,
                     "receipt_file": fname if not receipt_saved else None,
+                    "user_id":      user_id,
                 }
                 receipt_saved = True
                 add_record(record)
@@ -1907,7 +2844,6 @@ async def on_message(message: discord.Message):
             if IS_RAILWAY:
                 try:
                     import nisshi as _nisshi
-                    import asyncio
                     drive_url = await asyncio.to_thread(
                         _nisshi.upload_to_drive, image_bytes, fname, media_type
                     )
@@ -1932,11 +2868,11 @@ async def on_message(message: discord.Message):
 
             # カテゴリが「その他」の場合は自動でアドバイス
             for r in saved_records:
-                if r["category"] == "その他":
+                if r["category"] in ("その他", "その他経費"):
                     advice = await ask_ai_category_advice(
                         f"{r['name']} ¥{r['amount']}円", r
                     )
-                    await message.channel.send(f"💬 カテゴリが「その他」になりました。\n\n{advice}")
+                    await message.channel.send(f"💬 カテゴリが「{r['category']}」になりました。\n\n{advice}")
         return
 
     # ══════════════════════════════════════
@@ -1960,6 +2896,15 @@ async def on_message(message: discord.Message):
             "**Q1. 事業の種類を教えてください。**\n"
             "例：フリーランスエンジニア / 個人事業主（デザイン） / 飲食店 等\n\n"
             "「スキップ」で省略"
+        )
+        return
+
+    if text_stripped in ["予定登録", "予定追加"]:
+        pending_schedule[user_id] = {"current_step": "title", "draft": {}, "at": now}
+        await message.channel.send(
+            "📅 **予定を登録します！**\n\n"
+            "📝 タイトルを入力してください：\n例：仕込み、打ち合わせ、定休日\n\n"
+            "（「中止」でいつでもやめられます）"
         )
         return
 
@@ -1988,63 +2933,46 @@ async def on_message(message: discord.Message):
         )
         return
 
-    # ── 金額を含む短いメッセージ → 直接手入力として処理 ──
-    import re as _re2
-    INCOME_WORDS = ["もらった", "入った", "収入", "給料", "売上", "振込", "報酬", "入金", "稼いだ", "もらえた"]
-    QUERY_WORDS  = ["今月", "先月", "いくら", "教えて", "見せて", "まとめ", "収支", "明細", "時間", "時", "分",
-                    "月の", "番号", "電話", "ID", "パス", "コード",
-                    "持ってきて", "持って来て", "送って", "貸して", "払って",
-                    "明日", "あした", "来週", "予定", "かな", "かも", "だろう"]
-    is_short_expense = (
-        len(text) < 40
-        and bool(_re2.search(r'[0-9０-９]{2,}', text))
-        and not any(kw in text for kw in QUERY_WORDS)
-        and not any(kw in text for kw in INCOME_WORDS)
-    )
-    if is_short_expense and user_id not in pending_manual:
-        await message.channel.send("🔍 読み取り中...")
-        parsed = await parse_manual_ai(text, now)
-        if parsed:
-            purpose_emoji = "💼" if parsed["purpose"] == "仕事" else "🏠"
-            record = {
-                "id": make_record_id(parsed["date"], "manual"),
-                "year": parsed["year"], "month": parsed["month"],
-                "date": parsed["date"], "type": "支出",
-                "name": parsed["name"], "amount": parsed["amount"],
-                "category": parsed["category"], "purpose": parsed["purpose"],
-                "note": "手入力", "receipt_file": None, "user_id": user_id,
-            }
-            add_record(record)
-            set_last_context(user_id, record)
-            logger.info(f"✅ 直接入力記録: {record['name']} ¥{record['amount']:,}")
-            await message.channel.send(f"✅ 記録しました！\n{record_confirm_msg(record)}")
-            return
-
     last_ctx = last_record_context.get(user_id)
-    intent   = await ask_ai_intent(text, now, last_ctx)
+    recent   = recent_talk.setdefault(talk_key, deque(maxlen=3))
+    intent   = schedule_show_intent(text)
+    if not intent:
+        try:
+            async with message.channel.typing():
+                intent = await ask_ai_intent(text, now, last_ctx, recent, previous["summary"] if previous else "")
+        except reception.ReceptionError as e:
+            await message.channel.send(f"⚠️ {e}")
+            return
     action   = intent.get("intent", "unknown")
+    recent.append((text[:300], intent["text"][:300] if action == "reply" else f"（{action} を選んだ）"))
     logger.info(f"🤖 intent={action} user={user_id} text={text[:40]}")
 
-    # 直近記録の修正（複数フィールド対応・即反映）
-    if action == "edit":
-        if not last_ctx:
-            await message.channel.send("📭 まだ記録がありません。レシートを送るか「手入力」で記録してください。")
-            return
-        edits = intent.get("edits", [])
-        # 旧形式（field/value）との後方互換
-        if not edits and intent.get("field"):
-            edits = [{"field": intent.get("field"), "value": intent.get("value","")}]
-        if not edits:
-            await message.channel.send("❓ 修正内容が読み取れませんでした。")
-            return
-        ok_lines, err_lines = apply_edits(
-            user_id, edits,
-            last_ctx["year"], last_ctx["month"], last_ctx["index"], now
-        )
-        if ok_lines:
-            await message.channel.send(f"✅ 修正しました！\n```\n" + "\n".join(ok_lines) + "\n```")
-        for err in err_lines:
-            await message.channel.send(err)
+    # 会話・聞き返し
+    if action == "reply":
+        # チャンネルを決めていないときは、ほかの人の雑談に返事をしない
+        if intent["kind"] == "question" or KAKEIBO_CHANNEL_ID or ALLOWED_CHANNELS:
+            await message.channel.send(intent["text"][:1900], allowed_mentions=discord.AllowedMentions.none())
+        return
+
+    if action == "cancel":
+        await message.channel.send("❌ 中止しました。" if previous else "ℹ️ 今、入力中の操作はありません。")
+        return
+
+    # 記録・変更・登録は、内容を見せて「はい」と確認してから実行する
+    if action in reception.CONFIRM_ACTIONS:
+        await propose_action(message, intent, now, last_ctx["record"] if last_ctx else None)
+        return
+
+    # カレンダーの予定を、言葉で数える（過去の予定も数える。読むだけ）
+    if action == "calendar_count":
+        await count_calendar(message, intent)
+        return
+
+    # 民泊清掃の帳票（作るだけで、記録は変えない）
+    if action == "cleaning":
+        message.content = reception.cleaning_request(intent)
+        if not (seisou and await seisou.handle(message)):
+            await message.channel.send("❓ 帳票を作れませんでした。「10月の物件Aの明細」のように送ってください。")
         return
 
     # 直近記録の削除
@@ -2067,9 +2995,14 @@ async def on_message(message: discord.Message):
     # 収支表示
     if action == "show":
         t_year, t_month = intent.get("year", now.year), intent.get("month", now.month)
+        if not valid_year_month(t_year, t_month):
+            await message.channel.send("❓ 年月を読み取れませんでした。例：「10月の収支見せて」")
+            return
         records = load_records(t_year, t_month, user_id)
         if not records:
-            await message.channel.send(f"📭 {t_year}年{t_month}月の記録はまだありません。")
+            await message.channel.send(
+                f"📭 {t_year}年{t_month}月の記録はまだありません。" + NL + "【考えられる原因】" + NL
+                + "・この月に、レシートや支出をまだ記録していません。" + NL + months_with_records_text(user_id))
             return
         await message.channel.send(build_summary(t_year, t_month, records))
         return
@@ -2079,6 +3012,9 @@ async def on_message(message: discord.Message):
         cat     = intent.get("category", "")
         t_year  = intent.get("year",  now.year)
         t_month = intent.get("month", now.month)
+        if not valid_year_month(t_year, t_month):
+            await message.channel.send("❓ 年月を読み取れませんでした。例：「10月の収支見せて」")
+            return
         records = load_records(t_year, t_month, user_id)
         items   = [r for r in records if r.get("category") == cat and r.get("type") == "支出"]
         total   = sum(r["amount"] for r in items)
@@ -2086,22 +3022,6 @@ async def on_message(message: discord.Message):
         for r in sorted(items, key=lambda x: x.get("date","")):
             lines.append(f"💸 {r['date']} {r['name']} ¥{r['amount']:,}")
         await message.channel.send("\n".join(lines))
-        return
-
-    # 収入記録
-    if action == "income":
-        amount = int(str(intent.get("amount", 0)).replace(",",""))
-        name   = str(intent.get("name", "収入")).strip() or "収入"
-        record = {
-            "id": make_record_id(now.strftime("%Y-%m-%d"), "income"),
-            "year": now.year, "month": now.month, "date": now.strftime("%Y-%m-%d"),
-            "type": "収入", "name": name, "amount": amount, "category": "収入", "note": "",
-            "user_id": user_id,
-        }
-        add_record(record)
-        set_last_context(user_id, record)
-        logger.info(f"💰 収入: {name} ¥{amount:,}")
-        await message.channel.send(f"✅ 収入を記録しました！\n{record_confirm_msg(record)}")
         return
 
     # 手入力モード
@@ -2114,44 +3034,6 @@ async def on_message(message: discord.Message):
             "　　「5/15 ランチ代 1800円 仕事」\n\n"
             "「キャンセル」で中止"
         )
-        return
-
-    # 定期費用の登録
-    if action == "add_recurring":
-        item = {
-            "name":     intent.get("name", ""),
-            "amount":   intent.get("amount", 0),
-            "day":      intent.get("day", 1),
-            "category": intent.get("category", "その他"),
-            "purpose":  intent.get("purpose", "個人"),
-            "type":     "支出",
-            "user_id":  user_id,
-        }
-        if not item["name"] or not item["amount"]:
-            await message.channel.send("❓ 名前と金額が読み取れませんでした。\n例：「毎月1日に家賃8万円」")
-            return
-        items = get_recurring()
-        items = [i for i in items if not (i["name"] == item["name"] and i["user_id"] == user_id)]
-        items.append(item)
-        set_recurring(items)
-        await message.channel.send(
-            f"🔄 定期費用を登録しました！\n"
-            f"`毎月{item['day']}日 / {item['name']} / ¥{item['amount']:,} / {item['category']}`\n"
-            f"毎月自動で記録されます。"
-        )
-        return
-
-    # 予算設定
-    if action == "set_budget":
-        cat    = intent.get("category", "")
-        amount = intent.get("amount", 0)
-        if not cat or not amount:
-            await message.channel.send("❓ カテゴリと金額が読み取れませんでした。\n例：「食費の予算3万円」")
-            return
-        budgets = get_budgets()
-        budgets[cat] = amount
-        set_budgets(budgets)
-        await message.channel.send(f"💰 **{cat}**の月予算を **¥{amount:,}** に設定しました！\n80%超えたら通知します。")
         return
 
     # 過去記録の検索
@@ -2176,6 +3058,9 @@ async def on_message(message: discord.Message):
     # 年間集計
     if action == "summary":
         s_year = intent.get("year", now.year)
+        if not valid_year_month(s_year, 1):
+            await message.channel.send("❓ 年を読み取れませんでした。例：「今年のまとめ」")
+            return
         await message.channel.send(f"📊 {s_year}年の確定申告用ファイルを作成中...")
         path = create_annual_summary(s_year, user_id)
         await message.channel.send(
@@ -2191,11 +3076,91 @@ async def on_message(message: discord.Message):
         await message.channel.send(f"💬 {advice}")
         return
 
+    # 予定確認・予定削除
+    if action in ("calendar_show", "calendar_delete"):
+        cal_type = intent.get("calendar", "both")
+        targets: list[tuple[str, str]] = []
+        for cid, cname, ctype in [(SHOP_CALENDAR_ID, "お店", "shop"),
+                                  (PERSONAL_CALENDAR_ID, "個人", "personal")]:
+            # 同じカレンダーを2回表示しない
+            if cal_type in ("both", ctype) and calendar_ready(cid) and cid not in [t[0] for t in targets]:
+                targets.append((cid, cname))
+
+        if not targets and action == "calendar_show":
+            # カレンダー未設定なら、Botに登録した予定を見せる
+            today = now.strftime("%Y-%m-%d")
+            until = now + timedelta(days=clamp_days(intent.get("days")))
+            items, y, m = [], now.year, now.month
+            while (y, m) <= (until.year, until.month):
+                items += schedule_manager.load_schedules(schedule_dir(user_id), y, m)
+                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+            items = [s for s in items if today <= s.get("date", "") <= until.strftime("%Y-%m-%d")]
+            items.sort(key=lambda s: (s["date"], s.get("start_time") or ""))
+            if ical_source.is_configured():
+                try:
+                    events = await asyncio.to_thread(ical_source.fetch, now.date(), until.date())
+                except ical_source.IcalError as e:
+                    logger.warning(f"カレンダー取得に失敗: {e}")
+                    await message.channel.send(f"⚠️ {e}")
+                else:
+                    cal = ["🗓️ **カレンダーの予定**\n"]
+                    cal += [ical_source.format_line(e) for e in events[:30]] or ["予定はありません。"]
+                    if not events:
+                        cal.append("【考えられる原因】")
+                        cal += await asyncio.to_thread(ical_source.explain_empty, until.year, until.month, now.date())
+                    if len(events) > 30:
+                        cal.append(f"…他 {len(events) - 30} 件")
+                    await message.channel.send("\n".join(cal)[:1900])
+            lines = ["📅 **Botに登録した予定**\n"]
+            lines += [schedule_manager.format_schedule_line(s) for s in items[:30]] or ["予定はありません。"]
+            if len(items) > 30:
+                lines.append(f"…他 {len(items) - 30} 件")
+            await message.channel.send("\n".join(lines)[:1900])
+            return
+        if not targets:
+            await message.channel.send(
+                ("⚠️ Googleカレンダーが未設定です。\n" if not ical_source.is_configured()
+                 else "⚠️ カレンダーは読み取り専用なので、Botからは削除できません。\n") +
+                "Botに登録した予定は、登録メッセージに返信して「消して」と送ると削除できます。"
+            )
+            return
+
+        days       = clamp_days(intent.get("days")) if action == "calendar_show" else 30
+        lines      = ["🗑️ どの予定を削除しますか？\n"]
+        events_map = {}
+        for cid, cname in targets:
+            try:
+                events = await run_calendar(calendar_manager.get_events, cid, days)
+            except Exception as e:
+                logger.error(f"カレンダー取得エラー: {e}")
+                await message.channel.send(
+                    f"❌ {cname}カレンダーを取得できませんでした。カレンダーの共有設定を確認してください。")
+                continue
+            if action == "calendar_show":
+                await message.channel.send(
+                    calendar_manager.format_events_list(events, f"{cname}カレンダー", days)[:1900])
+                continue
+            for ev in events[:5]:
+                idx = str(len(events_map) + 1)
+                events_map[idx] = (cid, ev["id"], ev["title"])
+                lines.append(f"{idx}. [{cname}] {calendar_manager.format_event(ev)}")
+
+        if action == "calendar_show":
+            return
+        if not events_map:
+            await message.channel.send("📭 削除できる予定が見つかりませんでした。")
+            return
+        lines.append("\n削除する番号を送ってください。（キャンセルは「キャンセル」）")
+        pending_delete[user_id] = {"type": "calendar", "events_map": events_map}
+        await message.channel.send("\n".join(lines))
+        return
+
     # ヘルプ
     if action == "help":
         await message.channel.send(
             "📖 **家計簿Botの使い方**\n\n"
             "📸 **レシート記録** → 画像を送るだけ\n"
+            "🎤 **声で頼む** → ボイスメッセージを送り、聞き取った内容を確認して「はい」\n"
             "💰 **収入記録** → 「給料15万入った」「収入5000円 副業」\n"
             "📊 **収支確認** → 「今月見せて」「先月の明細」「3月の収支」\n"
             "📂 **カテゴリ別** → 「今月の食費いくら？」「先月の交通費教えて」\n"
@@ -2207,7 +3172,11 @@ async def on_message(message: discord.Message):
             "🔄 **定期費用** → 「毎月1日に家賃8万円」\n"
             "💰 **予算設定** → 「食費の予算3万円」\n"
             "🔍 **検索** → 「セブンの記録」「5000円以上の支出」\n"
-            "📊 **経理モード** → 「経理モード」で税務・経理AIに切り替え"
+            "📊 **経理モード** → 「経理モード」で税務・経理AIに切り替え\n"
+            "📅 **予定登録** → 「12/2の10時から打ち合わせを入れて」（順番に入力するなら「予定登録」）\n"
+            "💬 **ふだんの言葉で頼めます。** 記録や変更は、内容を見て「はい」と答えるまで実行しません\n"
+            "📅 **予定確認** → 「今週の予定見せて」\n"
+            "✏️ **予定の修正・削除** → 登録メッセージに返信して「場所を変更」「消して」"
         )
         return
 

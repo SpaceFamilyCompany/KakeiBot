@@ -1,4 +1,5 @@
-import os
+import sys
+
 import anthropic
 
 with open("README.md", "r", encoding="utf-8") as f:
@@ -33,9 +34,13 @@ DESIGN_SPEC = """
 
 client = anthropic.Anthropic()
 
-message = client.messages.create(
-    model="claude-opus-4-7",
-    max_tokens=8000,
+# モデルは、公式ドキュメントで最新版を確認して使う（https://platform.claude.com/docs/en/models/overview）
+# 回答を控えたときは、サーバーが代わりのモデルで答える（公式の推奨設定）
+with client.beta.messages.stream(
+    model="claude-opus-5-5",
+    max_tokens=64000,
+    betas=["server-side-fallback-2026-07-01"],
+    fallbacks="default",
     messages=[
         {
             "role": "user",
@@ -57,15 +62,21 @@ message = client.messages.create(
 - <!DOCTYPE html>から</html>まで出力してください"""
         }
     ]
-)
+) as stream:
+    message = stream.get_final_message()
 
-html = message.content[0].text.strip()
+# 新しいモデルは、先頭に「考えた内容」のブロックが入ることがあるので、文章だけを読む
+html = "".join(b.text for b in message.content if b.type == "text").strip()
+if message.stop_reason != "end_turn":
+    sys.exit(f"LPを作れませんでした（{message.stop_reason}）。今のLPは変えていません。")
 
 if html.startswith("```"):
     html = "\n".join(html.split("\n")[1:])
 if html.endswith("```"):
     html = html.rsplit("```", 1)[0]
 html = html.strip()
+if not html.lower().startswith("<!doctype html") or not html.lower().endswith("</html>"):
+    sys.exit("完全なHTMLが返りませんでした。今のLPは変えていません。")
 
 with open("docs/index.html", "w", encoding="utf-8") as f:
     f.write(html)

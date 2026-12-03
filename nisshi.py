@@ -18,10 +18,10 @@ from datetime import datetime, timezone, timedelta
 IS_RAILWAY             = os.environ.get("RAILWAY_ENVIRONMENT") is not None
 NOTION_TOKEN           = os.getenv("NOTION_TOKEN", "")
 GOOGLE_SA_JSON         = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
-GOOGLE_DRIVE_FOLDER_ID = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "1AP6eDCgOA_l1RiGxRPobCg9VROQEwxn1")
-MEMO_PAGE_ID           = os.getenv("MEMO_PAGE_ID", "367945a0ab9a8177bbbde89ca94e9656")
+GOOGLE_DRIVE_FOLDER_ID = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "")
+MEMO_PAGE_ID           = os.getenv("MEMO_PAGE_ID", "")
 MEMO_CHANNEL_NAME      = os.getenv("MEMO_CHANNEL_NAME", "今日のメモ")
-KAKEIBO_CHANNEL_ID     = int(os.getenv("KAKEIBO_CHANNEL_ID", "0")) or None
+KAKEIBO_CHANNEL_ID     = int(os.getenv("KAKEIBO_CHANNEL_ID") or "0") or None
 MEMO_TRIGGERS          = ["メモ", "アイデア", "📝", "💡", "日記", "日誌", "memo", "idea", "note"]
 MAX_IMAGE_BYTES        = 5 * 1024 * 1024  # 5MB
 
@@ -36,7 +36,7 @@ NOTION_HEADERS = {
 
 # ── Google Drive（N3: 遅延import）────────────────────────
 def _drive_available() -> bool:
-    return bool(IS_RAILWAY and GOOGLE_SA_JSON)
+    return bool(IS_RAILWAY and GOOGLE_SA_JSON and GOOGLE_DRIVE_FOLDER_ID)
 
 def _drive_service():
     try:
@@ -73,6 +73,8 @@ def _get_or_create_month_folder(service, now: datetime) -> str:
 
 def upload_to_drive(image_bytes: bytes, original_filename: str, mime_type: str = "image/jpeg") -> str:
     """同期関数。asyncio.to_thread()経由で呼ぶこと（N5対策）"""
+    if not GOOGLE_DRIVE_FOLDER_ID:
+        raise RuntimeError("GOOGLE_DRIVE_FOLDER_ID が未設定です")
     from googleapiclient.http import MediaIoBaseUpload
     service = _drive_service()
     now = datetime.now(JST)
@@ -92,7 +94,7 @@ def upload_to_drive(image_bytes: bytes, original_filename: str, mime_type: str =
 
 # ── Notion（N2: 全てtry-exceptで保護）───────────────────
 def _notion_patch(path: str, body: dict) -> bool:
-    if not NOTION_TOKEN:
+    if not NOTION_TOKEN or not MEMO_PAGE_ID:
         return False
     try:
         r = requests.patch(
@@ -199,9 +201,9 @@ async def handle(message) -> bool:
     航海日誌の処理を行う。
     処理した場合はTrue（bot.pyの家計簿処理をスキップ）。
     処理しなかった場合はFalse。
-    NOTION_TOKENが未設定の場合は常にFalseを返す。
+    NOTION_TOKEN または MEMO_PAGE_ID が未設定の場合は常にFalseを返す。
     """
-    if not NOTION_TOKEN:
+    if not NOTION_TOKEN or not MEMO_PAGE_ID:
         return False
 
     text   = message.content.strip()

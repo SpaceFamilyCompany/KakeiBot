@@ -41,10 +41,22 @@ categories:
 # 使用するClaudeモデルの設定です。
 # 通常は変更不要です。
 ai:
-  model: claude-haiku-4-5-20251001
-  receipt_max_tokens: 512
-  intent_max_tokens: 400
-  category_advice_max_tokens: 200
+  # モデルは、公式ドキュメントで最新版を確認して使う（https://platform.claude.com/docs/en/models/overview）
+  model: claude-haiku-5-5
+  # ふだんの言葉の依頼を受け付け、使う機能を選ぶモデル
+  reception_model: claude-haiku-5-5
+  # 経理モードの難しい質問に答えるモデル
+  expert_model: claude-sonnet-5-5
+  receipt_max_tokens: 4096
+  category_advice_max_tokens: 2048
+
+# ── ボイスメッセージ ────────────────────────────────────────
+# 声をこのPCの中で文字にします（音声は外部サービスに送りません）。
+# 使う前に pip install -r requirements-voice.txt を実行してください。
+voice:
+  enabled: true
+  # tiny / base / small（右ほど正確だが、遅くなりメモリも多く使う）
+  model: base
 
 # ── 事業プロフィール（経理AIアドバイザーが参照） ──────────────
 # あなたの事業内容を記入してください。経理AIの回答精度が上がります。
@@ -54,14 +66,18 @@ business_profile: ""
 
 # ── Googleカレンダー設定 ────────────────────────────────────
 calendar:
-  # お店用カレンダーID
-  # GoogleカレンダーのURLまたは設定→マイカレンダー→「カレンダーの設定」から確認
-  # 例: xxxxx@group.calendar.google.com
-  # 個人のメインカレンダーの場合は "primary" のまま
-  shop_calendar_id: "primary"
+  # サービスアカウント方式で連携します（.env の GOOGLE_SERVICE_ACCOUNT_JSON が必要）。
+  # 使うカレンダーは、サービスアカウントのメールアドレスに
+  # 「予定の変更」の権限で共有してください。
+  # ※ "primary" は使えません（サービスアカウント自身のカレンダーを指すため）。
+  # ※ 環境変数 SHOP_CALENDAR_ID / PERSONAL_CALENDAR_ID があれば、そちらを優先します。
 
-  # 個人用カレンダーID（メインのGoogleカレンダーは "primary"）
-  personal_calendar_id: "primary"
+  # お店用カレンダーID（Googleカレンダーの「設定と共有」→「カレンダーの統合」で確認）
+  # 例: xxxxx@group.calendar.google.com
+  shop_calendar_id: ""
+
+  # 個人用カレンダーID（メインのカレンダーは自分の Gmail アドレス）
+  personal_calendar_id: ""
 
   # Discordリマインダーを送るユーザーID
   # DiscordでユーザーIDを確認：設定→詳細設定→開発者モードをオン→自分のアイコンを右クリック→IDをコピー
