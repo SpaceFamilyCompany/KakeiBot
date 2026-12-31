@@ -35,6 +35,7 @@ import ical_source
 import main_menu
 import reply_buttons
 import reception
+import reminder_watch
 import schedule_manager
 import voice_input
 
@@ -1683,6 +1684,7 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
 
             # Googleカレンダーに追加
             google_event_id = None
+            headline = "✅ 予定を登録しました！"
             cal_id = SHOP_CALENDAR_ID if draft.get("calendar") == "shop" else PERSONAL_CALENDAR_ID
             if not calendar_ready(cal_id):
                 gcal_status = "ℹ️ Googleカレンダーは未設定のため、Botの中だけに保存しました。"
@@ -1704,7 +1706,9 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
                     gcal_status = "✅ Googleカレンダーにも追加しました！"
                 except Exception as e:
                     logger.warning(f"Googleカレンダー追加エラー: {e}")
-                    gcal_status = "⚠️ Googleカレンダーへの追加に失敗しました（Botの中には保存しました）。"
+                    headline = "⚠️ **Googleカレンダーに追加できませんでした。** 予定はBotの中だけに保存しました。"
+                    gcal_status = (f"{calendar_manager.explain_error(e)}\n"
+                                   "直したあとは、このメッセージに返信して「消して」と送ってから、登録し直してください。")
 
             draft["google_event_id"] = google_event_id
             draft["google_calendar_id"] = cal_id if google_event_id else ""
@@ -1714,7 +1718,7 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
 
             confirm_text = schedule_manager.format_schedule_confirm(draft)
             await message.channel.send(
-                f"✅ 予定を登録しました！\n{confirm_text}\n{gcal_status}\n"
+                f"{headline}\n{confirm_text}\n{gcal_status}\n"
                 f"↩️ このメッセージに返信すると予定を修正・削除できます\n"
                 f"||[schedule_id:{draft['id']}:{draft['year']}:{draft['month']}]||"
             )
@@ -1730,35 +1734,40 @@ async def handle_schedule_step(message: discord.Message, state: dict, text: str,
             await message.channel.send("❌ キャンセルしました。")
 
 
-_reminded: dict[tuple, datetime] = {}  # 通知済みの予定（同じ予定を2回通知しない）
+reminder_watcher = reminder_watch.ReminderWatcher(calendar_manager.list_events, REMINDER_MINUTES)
 
 
 @tasks.loop(minutes=1)
 async def reminder_task():
-    """1分ごとにカレンダーをチェックしてDiscordにリマインダーを送る"""
+    """1分ごとに、もうすぐ始まる予定と、カレンダーを読めない状態をDiscordで知らせる"""
     try:
         names: dict[str, str] = {}
         for cal_id, name in ((SHOP_CALENDAR_ID, "お店"), (PERSONAL_CALENDAR_ID, "個人")):
             if cal_id:
                 names.setdefault(cal_id, name)
-        now = datetime.now()
-        for key in [k for k, t in _reminded.items() if now - t > timedelta(hours=1)]:
-            _reminded.pop(key)
-
-        upcoming = await run_calendar(
-            calendar_manager.get_upcoming_for_reminder, list(names), REMINDER_MINUTES)
+        now = datetime.now(calendar_manager.JST)
+        upcoming, changes = await run_calendar(reminder_watcher.poll, list(names), now)
+        if not upcoming and not changes:
+            return
+        user = await bot.fetch_user(int(REMINDER_USER_ID))
         for event in upcoming:
-            key = (event["calendar_id"], event["id"], event["start"])
-            if key in _reminded:
-                continue
-            user = await bot.fetch_user(int(REMINDER_USER_ID))
+            minutes = max(1, round((reminder_watch.start_of(event) - now).total_seconds() / 60))
             await user.send(
                 f"⏰ **リマインダー**\n"
                 f"【{names[event['calendar_id']]}カレンダー】\n"
-                f"{calendar_manager.format_event(event)} が約{REMINDER_MINUTES}分後に始まります！"
+                f"{calendar_manager.format_event(event)} が約{minutes}分後に始まります！"
             )
-            _reminded[key] = now
+            reminder_watcher.mark_reminded(event)
             logger.info("⏰ リマインダー送信")
+        for cal_id, error in changes:
+            if error is None:
+                text = f"✅ {names[cal_id]}カレンダーを、また読めるようになりました。リマインダーを再開します。"
+            else:
+                logger.error(f"リマインダー停止（{names[cal_id]}カレンダー）: {type(error).__name__}")
+                text = (f"⚠️ **{names[cal_id]}カレンダーを読めないため、リマインダーが止まっています。**\n"
+                        f"{calendar_manager.explain_error(error)}")
+            await user.send(text)
+            reminder_watcher.mark_notified(cal_id, error, now)
     except Exception as e:
         logger.error(f"リマインダーエラー: {e}")
 
@@ -2946,13 +2955,15 @@ async def on_message(message: discord.Message):
                         user_id, schedule_manager.delete_schedule_by_id, r_year, r_month, event_id)
                     if deleted:
                         # Googleカレンダーからも削除（登録したときのカレンダーを使う）
-                        note = ""
+                        reply = f"🗑️ 予定「{deleted['title']}」を削除しました！"
                         if deleted.get("google_event_id"):
                             cal_id = deleted.get("google_calendar_id", "")
                             if not (calendar_ready(cal_id) and await run_calendar(
                                     calendar_manager.delete_event, cal_id, deleted["google_event_id"])):
-                                note = "\n⚠️ Googleカレンダー側は削除できませんでした。"
-                        await message.channel.send(f"🗑️ 予定「{deleted['title']}」を削除しました！{note}")
+                                reply = (f"⚠️ **Googleカレンダーの予定「{deleted['title']}」は削除できませんでした。** "
+                                         "Botの中の予定だけを削除しました。\n"
+                                         "Googleカレンダーを開いて、残っていれば消してください。")
+                        await message.channel.send(reply)
                     else:
                         await message.channel.send("❌ 予定が見つかりませんでした。")
                     return

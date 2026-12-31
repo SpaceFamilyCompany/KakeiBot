@@ -231,6 +231,7 @@ KakeiBot/
 ├── reception.py         # ふだんの言葉の依頼を受け付け、使う機能を選ぶ
 ├── schedule_manager.py  # 予定の保存・Excel出力
 ├── calendar_manager.py  # Googleカレンダー連携（サービスアカウント方式）
+├── reminder_watch.py    # リマインダーの判定（カレンダーは10分おきに読む）
 ├── ical_source.py       # カレンダーの読み取り（iCal）
 ├── drive_sync.py        # Google Driveへのバックアップ・復元（Railway用）
 ├── voice_input.py       # ボイスメッセージの文字起こし

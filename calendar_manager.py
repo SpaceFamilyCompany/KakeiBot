@@ -131,7 +131,8 @@ def _to_event(item: dict, calendar_id: str) -> dict:
     }
 
 
-def _list_events(calendar_id: str, time_min: datetime, time_max: datetime) -> list:
+def list_events(calendar_id: str, time_min: datetime, time_max: datetime) -> list:
+    """期間内の予定を取得する。失敗したら例外を出す。"""
     result = get_service().events().list(
         calendarId=calendar_id,
         timeMin=time_min.isoformat(), timeMax=time_max.isoformat(),
@@ -143,7 +144,7 @@ def _list_events(calendar_id: str, time_min: datetime, time_max: datetime) -> li
 def get_events(calendar_id: str, days: int = 7) -> list:
     """1つのカレンダーの予定を取得する。失敗したら例外を出す（「予定なし」と区別するため）。"""
     now = datetime.now(JST)
-    return _list_events(calendar_id, now, now + timedelta(days=days))
+    return list_events(calendar_id, now, now + timedelta(days=days))
 
 
 def get_upcoming_events(calendar_ids: list, days: int = 7) -> list:
@@ -160,24 +161,14 @@ def get_upcoming_events(calendar_ids: list, days: int = 7) -> list:
     return events
 
 
-def get_upcoming_for_reminder(calendar_ids: list, minutes_ahead: int = 30) -> list:
-    """約 minutes_ahead 分後に始まる予定を取得する（終日の予定と、開始済みの予定は除く）"""
-    if not _available():
-        return []
-    target = datetime.now(JST) + timedelta(minutes=minutes_ahead)
-    window_start, window_end = target - timedelta(minutes=1), target + timedelta(minutes=1)
-    upcoming = []
-    for cal_id in calendar_ids:
-        try:
-            for event in _list_events(cal_id, window_start, window_end):
-                if "T" not in event["start"]:
-                    continue
-                start = datetime.fromisoformat(event["start"].replace("Z", "+00:00"))
-                if window_start <= start <= window_end:
-                    upcoming.append(event)
-        except Exception as ex:
-            logger.warning(f"リマインダー確認失敗 {cal_id}: {ex}")
-    return upcoming
+def explain_error(error: Exception) -> str:
+    """カレンダーを使えない理由を、利用者向けの1文にする。例外の中身（IDやURL）は出さない。"""
+    if type(error).__name__ == "RefreshError":
+        return "Googleのログインが切れています。Botを動かしているPCで、Googleにログインし直して、Botを再起動してください。"
+    status = getattr(getattr(error, "resp", None), "status", None)
+    if status in (401, 403, 404):
+        return "Googleカレンダーに断られました。ログインと、カレンダーの共有設定を確認してください。"
+    return "Googleカレンダーと通信できませんでした。しばらくしても直らないときは、Botのログを確認してください。"
 
 
 def format_event(event: dict) -> str:
