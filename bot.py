@@ -30,6 +30,7 @@ load_dotenv()
 
 import calendar_manager
 import ical_source
+import local_receipt
 import reception
 import schedule_manager
 import voice_input
@@ -96,6 +97,11 @@ def _default_yaml_config() -> dict:
             "model": "base",
         },
         "business_profile": "",
+        "receipt_reader": {
+            "program": "",
+            "models": "",
+            "timeout_seconds": 120,
+        },
         "calendar": {
             "shop_calendar_id": "",
             "personal_calendar_id": "",
@@ -992,8 +998,15 @@ def create_annual_summary(year: int, user_id: int = 0) -> Path:
 async def analyze_receipt(image_bytes: bytes, media_type: str) -> dict | None:
     """
     レシートを解析し、個人用・仕事用に自動分別して返す。
-    混在レシートの場合は records リストに2件返す。
+    混在レシートの場合は records リストに2件以上返す。
+    config.yml の receipt_reader.program を書くと、このPCの中だけで読む。読めなくても、画像を外へは送らない。
     """
+    if local_receipt.enabled(CONFIG["receipt_reader"]):
+        try:
+            return await asyncio.to_thread(local_receipt.read, CONFIG["receipt_reader"], image_bytes, media_type, CATEGORIES)
+        except local_receipt.ReadError as e:
+            logger.error(f"レシートの読み取りエラー: {e}")
+            return None
     b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
     business_profile = get_business_profile()
     profile_line = f"【事業プロフィール】\n{business_profile}\n\n" if business_profile else ""
@@ -2777,6 +2790,9 @@ async def on_message(message: discord.Message):
 
             if result.get("confidence") == "low":
                 await message.channel.send("⚠️ 読み取り精度が低いです。内容を確認してください。")
+
+            if result.get("warnings"):
+                await message.channel.send("⚠️ 確かめてください\n" + "\n".join(f"・{w}" for w in result["warnings"]))
 
             fname = make_receipt_filename(result["date"], result.get("name","不明"),
                                           attachment.filename, result.get("time"), now)

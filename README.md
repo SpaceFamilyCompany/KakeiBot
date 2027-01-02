@@ -186,6 +186,21 @@ Googleカレンダーの予定を読み取り、予定の確認と清掃の帳�
 
 ---
 
+## 🧾 レシートをPCの中だけで読む（任意）
+
+レシートの画像を、外部サービスに送らずに読めます。初期設定では、これまでどおり Anthropic の API で読みます。
+
+1. 読み取り部品（`space-kakeibo`）と学習済みモデルを、Botを動かしているPCに置く（部品は、社内の家計簿と同じもの）
+2. `config.yml` の `receipt_reader` に、部品とモデルの場所を書く
+3. Botを再起動する
+
+- 設定すると、読めなかったときも画像を外へ送らず、手入力に切り替えます。
+- 合計をほかの数字と照らし合わせられないときや、個人用か仕事用かを決められないときは、記録と一緒に知らせます。
+- 読める画像は JPEG・PNG・WebP です。
+- 文字の読み取りには、国立国会図書館の [NDLOCR-Lite](https://github.com/ndl-lab/ndlocr-lite) の学習済みモデル（CC BY 4.0）を使います。
+
+---
+
 ## ⚙️ 設定のカスタマイズ
 
 `config.yml` を編集することで動作をカスタマイズできます。
@@ -233,6 +248,7 @@ KakeiBot/
 ├── calendar_manager.py  # Googleカレンダー連携（サービスアカウント方式）
 ├── ical_source.py       # カレンダーの読み取り（iCal）
 ├── drive_sync.py        # Google Driveへのバックアップ・復元（Railway用）
+├── local_receipt.py     # レシートをPCの中だけで読む（任意）
 ├── voice_input.py       # ボイスメッセージの文字起こし
 ├── nisshi.py            # 航海日誌（メモをNotionに保存）
 ├── daily_log.py         # 航海日誌の自動生成（GitHub Actionsで毎日実行）
