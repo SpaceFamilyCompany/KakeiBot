@@ -50,6 +50,14 @@ ai:
   receipt_max_tokens: 4096
   category_advice_max_tokens: 2048
 
+# ── レシートの読み取り（このPCの中だけで読む） ────────────────
+# program に読み取り部品（space-kakeibo）の場所を書くと、レシートの画像を外部サービスに送らずに読みます。
+# 読めなかったときも外へは送らず、手入力に切り替えます。空のままなら、これまでどおり上の model（Claude）で読みます。
+receipt_reader:
+  program: ""            # 例: C:/kakeibo/space-kakeibo.exe
+  models: ""             # 学習済みモデルのフォルダ。例: C:/kakeibo/models
+  timeout_seconds: 120
+
 # ── ボイスメッセージ ────────────────────────────────────────
 # 声をこのPCの中で文字にします（音声は外部サービスに送りません）。
 # 使う前に pip install -r requirements-voice.txt を実行してください。
